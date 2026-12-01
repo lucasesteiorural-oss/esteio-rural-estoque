@@ -270,29 +270,45 @@ ctx = {
     "on_download_backup_confirmado": _on_download_backup_confirmado,
 }
 
-aba_dash, aba_compras, aba_fefo, aba_abc, aba_auditoria, aba_importacao, aba_ocultos = st.tabs(
-    [
-        "📊 1. Dashboard Executivo (Power BI)",
-        "🛒 2. Sugestão de Compras & Cotação",
-        "⏳ 3. Radar FEFO & Promoções IA",
-        "📈 4. Curva ABC Financeira",
-        "🔍 5. Auditoria de ERP",
-        "📥 6. Importação & Backup",
-        f"👁️‍🗨️ 7. Ocultar Produtos ({formatar_num_br(len(codigos_ocultos))})",
-    ]
-)
+if "nav_aba_ativa_esteio" not in st.session_state:
+    st.session_state["nav_aba_ativa_esteio"] = "dash"
 
-with aba_dash:
+rotulos_abas = {
+    "dash": "📊 1. Dashboard",
+    "compras": "🛒 2. Compras",
+    "fefo": "⏳ 3. Radar FEFO",
+    "abc": "📈 4. Curva ABC",
+    "auditoria": "🔍 5. Auditoria",
+    "importacao": "📥 6. Importar",
+    "ocultos": f"👁️ 7. Ocultos ({formatar_num_br(len(codigos_ocultos))})",
+}
+
+cols_nav = st.columns([1.05, 1.0, 1.05, 1.0, 0.95, 0.95, 1.1], gap="small")
+for col_nav, (chave_aba, titulo_aba) in zip(cols_nav, rotulos_abas.items()):
+    eh_ativa = st.session_state["nav_aba_ativa_esteio"] == chave_aba
+    if col_nav.button(
+        titulo_aba,
+        key=f"btn_nav_top_{chave_aba}",
+        use_container_width=True,
+        type="primary" if eh_ativa else "secondary",
+    ):
+        if not eh_ativa:
+            st.session_state["nav_aba_ativa_esteio"] = chave_aba
+            st.rerun()
+
+aba_ativa = st.session_state["nav_aba_ativa_esteio"]
+
+if aba_ativa == "dash":
     render_tab_dashboard(ctx)
-with aba_compras:
+elif aba_ativa == "compras":
     render_tab_compras(ctx)
-with aba_fefo:
+elif aba_ativa == "fefo":
     render_tab_fefo(ctx)
-with aba_abc:
+elif aba_ativa == "abc":
     render_tab_curva_abc(ctx)
-with aba_auditoria:
+elif aba_ativa == "auditoria":
     render_tab_auditoria(ctx)
-with aba_importacao:
+elif aba_ativa == "importacao":
     render_tab_importacao(ctx)
-with aba_ocultos:
+elif aba_ativa == "ocultos":
     render_tab_ocultos(ctx)

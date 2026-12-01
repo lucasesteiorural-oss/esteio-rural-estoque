@@ -20,6 +20,8 @@ from analytics import (
     gerar_textos_campanha_promocional_fefo,
 )
 
+_fragment_compat = getattr(st, "fragment", lambda fn: fn)
+
 
 def render_tab_fefo(ctx: dict) -> None:
     """Renderiza a Aba 3 — Radar FEFO & Promoções IA."""
@@ -269,157 +271,161 @@ def render_tab_fefo(ctx: dict) -> None:
                 )
 
             st.markdown("---")
-            st.markdown("#### 🤖 Simulador Interativo de Promoção & Gerador de Campanhas (WhatsApp / Equipe de Vendas)")
-            st.caption(
-                "Selecione abaixo qualquer lote crítico para ajustar o preço promocional respeitando o **Piso Tributário (Custo C1 + ICMS/PIS/COFINS/ST)** "
-                "e gerar instantaneamente a mensagem para clientes no WhatsApp e a meta diária para os vendedores no balcão."
-            )
-            df_candidatos_sim = df_fefo[
-                df_fefo["dias_para_vencer"].notna()
-                & (df_fefo["dias_para_vencer"] >= 0)
-                & (df_fefo["dias_para_vencer"] <= 120)
-            ].sort_values(["precisa_promocao", "capital_sobra", "dias_para_vencer"], ascending=[False, False, True]).reset_index(drop=True)
-
-            if df_candidatos_sim.empty:
-                st.info("Não há lotes vencendo nos próximos 120 dias para simular promoções.")
-            else:
-                opcoes_lote_sim = [
-                    f"[{r['codigo']}] {r['descricao']} — Lote: {r['lote'] or 'S/L'} | Vence em {int(r['dias_para_vencer'])}d ({r['validade']}) | "
-                    f"Saldo: {formatar_qtd_br(r['saldo_lote'])} un. | Sobra Projetada: {formatar_qtd_br(r['sobra_projetada'])} un. ({formatar_moeda_br(r['capital_sobra'])})"
-                    for _, r in df_candidatos_sim.iterrows()
-                ]
-                idx_lote_escolhido = st.selectbox(
-                    "🎯 Escolha o lote para simular a promoção e gerar os textos:",
-                    options=range(len(opcoes_lote_sim)),
-                    format_func=lambda i: opcoes_lote_sim[i],
-                    key="sel_lote_sim_fefo",
+            @_fragment_compat
+            def _render_simulador_fefo() -> None:
+                st.markdown("#### 🤖 Simulador Interativo de Promoção & Gerador de Campanhas (WhatsApp / Equipe de Vendas)")
+                st.caption(
+                    "Selecione abaixo qualquer lote crítico para ajustar o preço promocional respeitando o **Piso Tributário (Custo C1 + ICMS/PIS/COFINS/ST)** "
+                    "e gerar instantaneamente a mensagem para clientes no WhatsApp e a meta diária para os vendedores no balcão."
                 )
-                lote_sel = df_candidatos_sim.iloc[int(idx_lote_escolhido)]
-                cod_sim = str(lote_sel["codigo"])
-                desc_sim = str(lote_sel["descricao"])
-                lote_cod_sim = str(lote_sel["lote"])
-                val_sim = str(lote_sel["validade"])
-                dias_v_sim = int(lote_sel["dias_para_vencer"])
-                saldo_l_sim = float(lote_sel["saldo_lote"])
-                sobra_p_sim = float(lote_sel["sobra_projetada"])
-                custo_u_sim = float(lote_sel["custo_unitario"])
-                piso_imp_sim = float(lote_sel["preco_piso_imposto"])
-                tem_preco_real_sim = bool(lote_sel.get("tem_preco_real", False))
-                origem_preco_sim = str(lote_sel.get("origem_preco", ""))
-                preco_base_padrao = max(float(lote_sel["preco_atual_est"]), custo_u_sim * 1.25, 1.0)
-                desc_sug_padrao = float(lote_sel["desconto_sug_pct"]) if float(lote_sel["desconto_sug_pct"]) > 0 else 15.0
+                df_candidatos_sim = df_fefo[
+                    df_fefo["dias_para_vencer"].notna()
+                    & (df_fefo["dias_para_vencer"] >= 0)
+                    & (df_fefo["dias_para_vencer"] <= 120)
+                ].sort_values(["precisa_promocao", "capital_sobra", "dias_para_vencer"], ascending=[False, False, True]).reset_index(drop=True)
 
-                s_col1, s_col2, s_col3 = st.columns(3)
-                with s_col1:
-                    rotulo_preco_tab = (
-                        "💵 Preço Normal Balcão (✔️ Real Saídas):"
-                        if tem_preco_real_sim
-                        else "💵 Preço Normal Balcão (⚠️ Estimado — Confira):"
+                if df_candidatos_sim.empty:
+                    st.info("Não há lotes vencendo nos próximos 120 dias para simular promoções.")
+                else:
+                    opcoes_lote_sim = [
+                        f"[{r['codigo']}] {r['descricao']} — Lote: {r['lote'] or 'S/L'} | Vence em {int(r['dias_para_vencer'])}d ({r['validade']}) | "
+                        f"Saldo: {formatar_qtd_br(r['saldo_lote'])} un. | Sobra Projetada: {formatar_qtd_br(r['sobra_projetada'])} un. ({formatar_moeda_br(r['capital_sobra'])})"
+                        for _, r in df_candidatos_sim.iterrows()
+                    ]
+                    idx_lote_escolhido = st.selectbox(
+                        "🎯 Escolha o lote para simular a promoção e gerar os textos:",
+                        options=range(len(opcoes_lote_sim)),
+                        format_func=lambda i: opcoes_lote_sim[i],
+                        key="sel_lote_sim_fefo",
                     )
-                    preco_tabela_input = st.number_input(
-                        rotulo_preco_tab,
-                        min_value=0.01,
-                        max_value=100000.0,
-                        value=float(round(preco_base_padrao, 2)),
-                        step=1.0,
-                        key=f"p_tab_sim_{cod_sim}_{lote_cod_sim}",
-                    )
-                with s_col2:
-                    desconto_aplicado_pct = st.slider(
-                        "🏷️ Desconto Promocional a Aplicar (%):",
-                        min_value=0.0,
-                        max_value=60.0,
-                        value=float(min(max(desc_sug_padrao, 0.0), 60.0)),
-                        step=1.0,
-                        key=f"desc_sim_{cod_sim}_{lote_cod_sim}",
-                    )
-                preco_por_calculado = round(preco_tabela_input * (1.0 - (desconto_aplicado_pct / 100.0)), 2)
-                with s_col3:
-                    preco_por_final = st.number_input(
-                        "🔥 Preço Promocional Final ('Por R$'):",
-                        min_value=0.01,
-                        max_value=100000.0,
-                        value=float(max(preco_por_calculado, 0.01)),
-                        step=0.50,
-                        key=f"p_por_sim_{cod_sim}_{lote_cod_sim}_{desconto_aplicado_pct}",
-                    )
+                    lote_sel = df_candidatos_sim.iloc[int(idx_lote_escolhido)]
+                    cod_sim = str(lote_sel["codigo"])
+                    desc_sim = str(lote_sel["descricao"])
+                    lote_cod_sim = str(lote_sel["lote"])
+                    val_sim = str(lote_sel["validade"])
+                    dias_v_sim = int(lote_sel["dias_para_vencer"])
+                    saldo_l_sim = float(lote_sel["saldo_lote"])
+                    sobra_p_sim = float(lote_sel["sobra_projetada"])
+                    custo_u_sim = float(lote_sel["custo_unitario"])
+                    piso_imp_sim = float(lote_sel["preco_piso_imposto"])
+                    tem_preco_real_sim = bool(lote_sel.get("tem_preco_real", False))
+                    origem_preco_sim = str(lote_sel.get("origem_preco", ""))
+                    preco_base_padrao = max(float(lote_sel["preco_atual_est"]), custo_u_sim * 1.25, 1.0)
+                    desc_sug_padrao = float(lote_sel["desconto_sug_pct"]) if float(lote_sel["desconto_sug_pct"]) > 0 else 15.0
 
-                desc_efetivo_pct = max(0.0, ((preco_tabela_input - preco_por_final) / max(preco_tabela_input, 0.01)) * 100.0)
-                imposto_un_sim = preco_por_final * (float(aliquota_imp_fefo) / 100.0)
-                lucro_liq_un_sim = preco_por_final - imposto_un_sim - custo_u_sim
-                margem_liq_sim_pct = ((lucro_liq_un_sim / preco_por_final) * 100.0) if preco_por_final > 0 else 0.0
-                caixa_recuperado_total = saldo_l_sim * preco_por_final
-                lucro_liq_total_lote = saldo_l_sim * lucro_liq_un_sim
+                    s_col1, s_col2, s_col3 = st.columns(3)
+                    with s_col1:
+                        rotulo_preco_tab = (
+                            "💵 Preço Normal Balcão (✔️ Real Saídas):"
+                            if tem_preco_real_sim
+                            else "💵 Preço Normal Balcão (⚠️ Estimado — Confira):"
+                        )
+                        preco_tabela_input = st.number_input(
+                            rotulo_preco_tab,
+                            min_value=0.01,
+                            max_value=100000.0,
+                            value=float(round(preco_base_padrao, 2)),
+                            step=1.0,
+                            key=f"p_tab_sim_{cod_sim}_{lote_cod_sim}",
+                        )
+                    with s_col2:
+                        desconto_aplicado_pct = st.slider(
+                            "🏷️ Desconto Promocional a Aplicar (%):",
+                            min_value=0.0,
+                            max_value=60.0,
+                            value=float(min(max(desc_sug_padrao, 0.0), 60.0)),
+                            step=1.0,
+                            key=f"desc_sim_{cod_sim}_{lote_cod_sim}",
+                        )
+                    preco_por_calculado = round(preco_tabela_input * (1.0 - (desconto_aplicado_pct / 100.0)), 2)
+                    with s_col3:
+                        preco_por_final = st.number_input(
+                            "🔥 Preço Promocional Final ('Por R$'):",
+                            min_value=0.01,
+                            max_value=100000.0,
+                            value=float(max(preco_por_calculado, 0.01)),
+                            step=0.50,
+                            key=f"p_por_sim_{cod_sim}_{lote_cod_sim}_{desconto_aplicado_pct}",
+                        )
 
-                sm1, sm2, sm3, sm4 = st.columns(4)
-                sm1.metric(
-                    "Preço Piso (Custo + Impostos)",
-                    formatar_moeda_br(piso_imp_sim),
-                    f"Custo C1: {formatar_moeda_br(custo_u_sim)}",
-                )
-                sm2.metric(
-                    "Preço Promo ('Por R$')",
-                    formatar_moeda_br(preco_por_final),
-                    f"-{formatar_num_br(desc_efetivo_pct, 1)}% s/ tabela",
-                )
-                sm3.metric(
-                    "Margem Líquida Pós-Impostos",
-                    formatar_pct_br(margem_liq_sim_pct, 1),
-                    f"{formatar_moeda_br(lucro_liq_un_sim)} livres/un.",
-                    delta_color="normal" if lucro_liq_un_sim >= 0 else "inverse",
-                )
-                sm4.metric(
-                    "Caixa Total Recuperado no Lote",
-                    formatar_moeda_br(caixa_recuperado_total),
-                    f"Resultado Líq.: {formatar_moeda_br(lucro_liq_total_lote)}",
-                )
+                    desc_efetivo_pct = max(0.0, ((preco_tabela_input - preco_por_final) / max(preco_tabela_input, 0.01)) * 100.0)
+                    imposto_un_sim = preco_por_final * (float(aliquota_imp_fefo) / 100.0)
+                    lucro_liq_un_sim = preco_por_final - imposto_un_sim - custo_u_sim
+                    margem_liq_sim_pct = ((lucro_liq_un_sim / preco_por_final) * 100.0) if preco_por_final > 0 else 0.0
+                    caixa_recuperado_total = saldo_l_sim * preco_por_final
+                    lucro_liq_total_lote = saldo_l_sim * lucro_liq_un_sim
 
-                if preco_por_final < piso_imp_sim and custo_u_sim > 0:
-                    st.warning(
-                        f"⚠️ **Alerta Tributário:** O preço promocional escolhido (**{formatar_moeda_br(preco_por_final)}**) está abaixo do "
-                        f"**Piso de Equilíbrio com Impostos ({formatar_moeda_br(piso_imp_sim)})**, gerando perda líquida de "
-                        f"**{formatar_moeda_br(abs(lucro_liq_un_sim))} por unidade** após descontar {formatar_num_br(aliquota_imp_fefo, 1)}% de impostos. "
-                        f"Use apenas se o objetivo for desova de emergência para evitar perda de 100% no vencimento!"
+                    sm1, sm2, sm3, sm4 = st.columns(4)
+                    sm1.metric(
+                        "Preço Piso (Custo + Impostos)",
+                        formatar_moeda_br(piso_imp_sim),
+                        f"Custo C1: {formatar_moeda_br(custo_u_sim)}",
+                    )
+                    sm2.metric(
+                        "Preço Promo ('Por R$')",
+                        formatar_moeda_br(preco_por_final),
+                        f"-{formatar_num_br(desc_efetivo_pct, 1)}% s/ tabela",
+                    )
+                    sm3.metric(
+                        "Margem Líquida Pós-Impostos",
+                        formatar_pct_br(margem_liq_sim_pct, 1),
+                        f"{formatar_moeda_br(lucro_liq_un_sim)} livres/un.",
+                        delta_color="normal" if lucro_liq_un_sim >= 0 else "inverse",
+                    )
+                    sm4.metric(
+                        "Caixa Total Recuperado no Lote",
+                        formatar_moeda_br(caixa_recuperado_total),
+                        f"Resultado Líq.: {formatar_moeda_br(lucro_liq_total_lote)}",
                     )
 
-                preco_foi_editado_manual = abs(float(preco_tabela_input) - float(round(preco_base_padrao, 2))) >= 0.01
-                if not tem_preco_real_sim and not preco_foi_editado_manual:
-                    st.info(
-                        f"💡 **Atenção ao Preço 'De' ({origem_preco_sim}):** Este produto ainda não possui venda com valor faturado na aba `saidas_diarias`, "
-                        f"portanto o preço normal de **{formatar_moeda_br(preco_tabela_input)}** foi estimado pela margem ({formatar_num_br(margem_ref_fefo, 0)}%). "
-                        f"Confira/ajuste o preço real de prateleira no campo acima ou desmarque a opção abaixo para enviar o WhatsApp apenas com o preço final **'Por R$'**!"
+                    if preco_por_final < piso_imp_sim and custo_u_sim > 0:
+                        st.warning(
+                            f"⚠️ **Alerta Tributário:** O preço promocional escolhido (**{formatar_moeda_br(preco_por_final)}**) está abaixo do "
+                            f"**Piso de Equilíbrio com Impostos ({formatar_moeda_br(piso_imp_sim)})**, gerando perda líquida de "
+                            f"**{formatar_moeda_br(abs(lucro_liq_un_sim))} por unidade** após descontar {formatar_num_br(aliquota_imp_fefo, 1)}% de impostos. "
+                            f"Use apenas se o objetivo for desova de emergência para evitar perda de 100% no vencimento!"
+                        )
+
+                    preco_foi_editado_manual = abs(float(preco_tabela_input) - float(round(preco_base_padrao, 2))) >= 0.01
+                    if not tem_preco_real_sim and not preco_foi_editado_manual:
+                        st.info(
+                            f"💡 **Atenção ao Preço 'De' ({origem_preco_sim}):** Este produto ainda não possui venda com valor faturado na aba `saidas_diarias`, "
+                            f"portanto o preço normal de **{formatar_moeda_br(preco_tabela_input)}** foi estimado pela margem ({formatar_num_br(margem_ref_fefo, 0)}%). "
+                            f"Confira/ajuste o preço real de prateleira no campo acima ou desmarque a opção abaixo para enviar o WhatsApp apenas com o preço final **'Por R$'**!"
+                        )
+
+                    exibir_de_wpp = st.checkbox(
+                        "🏷️ Exibir preço antigo ('De: ~R$ X,XX~') e cálculo de economia na mensagem do WhatsApp",
+                        value=True,
+                        key=f"chk_exibir_de_wpp_{cod_sim}_{lote_cod_sim}",
+                        help="Se desmarcado, a mensagem de WhatsApp mostrará direto o Preço Especial de Lote ('Por R$'), sem exibir o preço 'De:'.",
                     )
 
-                exibir_de_wpp = st.checkbox(
-                    "🏷️ Exibir preço antigo ('De: ~R$ X,XX~') e cálculo de economia na mensagem do WhatsApp",
-                    value=True,
-                    key=f"chk_exibir_de_wpp_{cod_sim}_{lote_cod_sim}",
-                    help="Se desmarcado, a mensagem de WhatsApp mostrará direto o Preço Especial de Lote ('Por R$'), sem exibir o preço 'De:'.",
-                )
+                    txt_wpp_cli, txt_brief_eq = gerar_textos_campanha_promocional_fefo(
+                        codigo=cod_sim,
+                        descricao=desc_sim,
+                        lote=lote_cod_sim,
+                        validade=val_sim,
+                        dias_vencer=dias_v_sim,
+                        saldo_lote=saldo_l_sim,
+                        sobra_proj=sobra_p_sim,
+                        custo_unit=custo_u_sim,
+                        preco_de=preco_tabela_input,
+                        preco_por=preco_por_final,
+                        preco_piso=piso_imp_sim,
+                        desconto_pct=desc_efetivo_pct,
+                        aliquota_imp_pct=float(aliquota_imp_fefo),
+                        mecanica_sugerida=str(lote_sel["mecanica_ia"]),
+                        meta_giro_dia=float(lote_sel["meta_giro_dia"]),
+                        exibir_preco_de_whatsapp=exibir_de_wpp,
+                    )
 
-                txt_wpp_cli, txt_brief_eq = gerar_textos_campanha_promocional_fefo(
-                    codigo=cod_sim,
-                    descricao=desc_sim,
-                    lote=lote_cod_sim,
-                    validade=val_sim,
-                    dias_vencer=dias_v_sim,
-                    saldo_lote=saldo_l_sim,
-                    sobra_proj=sobra_p_sim,
-                    custo_unit=custo_u_sim,
-                    preco_de=preco_tabela_input,
-                    preco_por=preco_por_final,
-                    preco_piso=piso_imp_sim,
-                    desconto_pct=desc_efetivo_pct,
-                    aliquota_imp_pct=float(aliquota_imp_fefo),
-                    mecanica_sugerida=str(lote_sel["mecanica_ia"]),
-                    meta_giro_dia=float(lote_sel["meta_giro_dia"]),
-                    exibir_preco_de_whatsapp=exibir_de_wpp,
-                )
+                    col_msg1, col_msg2 = st.columns(2)
+                    with col_msg1:
+                        st.markdown("##### 📲 1. Mensagem Pronta para WhatsApp (Clientes / Fazendeiros)")
+                        st.code(txt_wpp_cli, language="markdown")
+                    with col_msg2:
+                        st.markdown("##### 🎯 2. Briefing de Meta para Equipe de Vendas (Balcão / Interno)")
+                        st.code(txt_brief_eq, language="markdown")
 
-                col_msg1, col_msg2 = st.columns(2)
-                with col_msg1:
-                    st.markdown("##### 📲 1. Mensagem Pronta para WhatsApp (Clientes / Fazendeiros)")
-                    st.code(txt_wpp_cli, language="markdown")
-                with col_msg2:
-                    st.markdown("##### 🎯 2. Briefing de Meta para Equipe de Vendas (Balcão / Interno)")
-                    st.code(txt_brief_eq, language="markdown")
+            _render_simulador_fefo()

@@ -4,6 +4,7 @@ Curva ABC Financeira, Resolução Temporal Vetorizada (merge_asof) e Auditorias 
 (Esteio Rural — Arquitetura Modular v37).
 """
 import pandas as pd
+import numpy as np
 import streamlit as st
 
 from parsers import (
@@ -23,6 +24,7 @@ from parsers import (
 # ==============================================================================
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def calcular_plano_promocional_fefo(
     df_estoque_ref: pd.DataFrame,
     df_custos_ref: pd.DataFrame,
@@ -327,6 +329,7 @@ def gerar_textos_campanha_promocional_fefo(
 # ==============================================================================
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def calcular_tabela_curva_abc(
     df_estoque_ref: pd.DataFrame,
     df_custos_ref: pd.DataFrame,
@@ -406,6 +409,7 @@ def calcular_tabela_curva_abc(
     return df_final_abc.reset_index(drop=True)
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def enriquecer_curva_abc_giro_t1(
     df_abc_base: pd.DataFrame,
     df_custos_ref: pd.DataFrame = None,
@@ -1178,6 +1182,7 @@ def resolver_custo_e_t1_temporal_saidas(
     return df_comb.drop(columns=["_orig_idx", "_cod_norm", "_dt_venda_ts", "_c1_at", "_t1_at"])
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def auditar_descontos_saidas_df(
     df_saidas_ref: pd.DataFrame,
     df_custos_ref: pd.DataFrame,
@@ -1535,6 +1540,7 @@ def auditar_ajustes_c1_t1_df(
     return df_res, resumo
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def auditar_fiscal_permanente_nf_c1_t1(
     df_entradas_ref: pd.DataFrame,
     df_custos_ref: pd.DataFrame,
@@ -1944,11 +1950,16 @@ def calcular_motor_giro_sazonal(
                 giro_ref_mp = giro_ref_mp.where(giro_ref_mp > 0.0, giro_base_s)
 
                 consumo_bruto_mp_mat = (entradas_transicao - del_trans).clip(lower=0.0)
+                dias_col_arr = np.array(
+                    [float(dias_por_coluna.get(c, 1)) for c in cols_transicao],
+                    dtype=float,
+                )
+                limite_mp_intervalo = giro_ref_mp.values[:, None] * dias_col_arr[None, :] * 3.0
                 mask_mp_anomalia_nf = (
                     (entradas_transicao > 0.0)
                     & eh_mp_por_idx.values[:, None]
                     & (
-                        ((giro_ref_mp.values[:, None] > 0.0) & (consumo_bruto_mp_mat >= (giro_ref_mp.values[:, None] * 3.0)))
+                        ((giro_ref_mp.values[:, None] > 0.0) & (consumo_bruto_mp_mat >= limite_mp_intervalo))
                         | ((giro_ref_mp.values[:, None] <= 0.0) & ((del_trans + saidas_transicao) <= 0.0))
                     )
                 )

@@ -268,6 +268,28 @@ def aplicar_tema_obsidian_bento() -> None:
             color: #94a3b8;
             margin-top: 6px;
         }
+        /* Destaque Neon para Botão Ativo (Navegação Principal e Ações Primárias) */
+        button[kind="primary"],
+        button[data-testid="stBaseButton-primary"] {
+            background: linear-gradient(135deg, #7c3aed 0%, #6366f1 100%) !important;
+            border: 1px solid rgba(196, 181, 253, 0.50) !important;
+            color: #ffffff !important;
+            font-weight: 700 !important;
+            box-shadow: 0 4px 16px rgba(124, 58, 237, 0.45) !important;
+        }
+        button[kind="secondary"],
+        button[data-testid="stBaseButton-secondary"] {
+            background: rgba(18, 22, 36, 0.88) !important;
+            border: 1px solid rgba(148, 163, 184, 0.18) !important;
+            color: #cbd5e1 !important;
+            font-weight: 600 !important;
+        }
+        button[kind="secondary"]:hover,
+        button[data-testid="stBaseButton-secondary"]:hover {
+            border-color: rgba(139, 92, 246, 0.55) !important;
+            color: #ffffff !important;
+            background: rgba(139, 92, 246, 0.14) !important;
+        }
         </style>
         """,
         unsafe_allow_html=True,

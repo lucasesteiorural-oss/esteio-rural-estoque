@@ -11,6 +11,7 @@ import threading
 import unicodedata
 from contextlib import contextmanager
 from datetime import timedelta
+from urllib.parse import quote
 import pandas as pd
 import streamlit as st
 
@@ -324,7 +325,7 @@ def _sanitizar_database_url(url_bruta: str) -> str:
     if not url_bruta:
         return ""
     s = str(url_bruta).strip().strip('"').strip("'")
-    s = re.sub(r":\[([^\[\]@]+)\]@", r":\1@", s)
+    s = re.sub(r":\[([^\[\]]+)\]@", lambda m: f":{quote(m.group(1), safe='-_.~')}@", s)
     if s.startswith("postgres://"):
         s = "postgresql://" + s[len("postgres://"):]
     return s
