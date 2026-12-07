@@ -29,6 +29,8 @@ from database import (
 )
 from analytics import (
     calcular_motor_giro_sazonal,
+    calcular_es_e_ponto_pedido_compras,
+    deve_aplicar_reforco_pico,
 )
 
 
@@ -95,7 +97,7 @@ def render_tab_compras(ctx: dict) -> None:
         placeholder="Ex: tigre  |  roda d'água, gaxeta  |  joelho 25",
         help="Busca inteligente: ignora acentos/apóstrofos (encontra RODA D'AGUA, RODA DAGUA e RODA D AGUA), aceita palavras fora de ordem e múltiplos termos separados por vírgula.",
     )
-    c_op1, c_op2, c_op3, c_op4, c_op5 = st.columns(5)
+    c_op1, c_op2, c_op3 = st.columns(3)
     with c_op1:
         incluir_zerados_com_giro = st.checkbox(
             "Incluir Saldo = 0 c/ giro",
@@ -105,21 +107,29 @@ def render_tab_compras(ctx: dict) -> None:
         usar_sugestao_reforcada_pico = st.checkbox(
             "⚡ Sugestão Reforçada (Pico)",
             value=True,
-            help="Quando um produto sofre uma queda brusca em 1 dia (ex: D KELLBYOL caindo de 41 para 11), sugere recompor o lote consumido + cobertura regular.",
+            help="Prioriza itens zerados com giro e ruptura iminente quando há queda brusca recente, sem super-inflar vendas esporádicas amortecidas.",
         )
     with c_op3:
+        amortecer_outliers_ativo = st.checkbox(
+            "🛡️ Amortecer Esporádicos (Anti-Outlier)",
+            value=True,
+            key="compras_amortecer_outliers_chk",
+            help="Suaviza vendas pontuais fora da curva (peso de 20% no excedente e corte no desvio-padrão) para evitar super-recomendações. Não altera Matérias-Primas (MP).",
+        )
+    c_op4, c_op5, c_op6 = st.columns(3)
+    with c_op4:
         filtrar_apenas_ruptura = st.checkbox(
             "🔥 Apenas Ruptura Iminente",
             value=False,
             help="Mostra somente produtos com giro ativo cujo estoque atual acaba antes ou durante o prazo de entrega do fornecedor (Autonomia ≤ Entrega).",
         )
-    with c_op4:
+    with c_op5:
         filtrar_apenas_picos = st.checkbox(
             "🚨 Apenas Saídas de Pico",
             value=False,
             help="Filtra somente os produtos que tiveram queda brusca recente para você conferir se foi venda real ou ajuste no Siagri.",
         )
-    with c_op5:
+    with c_op6:
         mostrar_comprados_transito = st.checkbox(
             f"🚚 Mostrar 'Já Comprei' ({formatar_num_br(len(codigos_em_transito))})",
             value=False,
@@ -153,6 +163,8 @@ def render_tab_compras(ctx: dict) -> None:
             df_saidas=df_sai_fonte,
             grupos_sku_custom=grupos_sku_custom,
             mp_custom_map=mp_custom_map,
+            amortecer_outliers=amortecer_outliers_ativo,
+            cobertura_dias=int(cobertura_desejada),
         )
         df_calc = df_base_giro.copy()
         codigos_nao_encontrados_lista = []
@@ -197,6 +209,10 @@ def render_tab_compras(ctx: dict) -> None:
                 df_merged["data_ult_dia"] = df_merged["data_ult_dia"].fillna("-")
                 df_merged["data_pico_recente"] = df_merged["data_pico_recente"].fillna("-")
                 df_merged["alerta_nf_nao_refletida"] = df_merged["alerta_nf_nao_refletida"].fillna("")
+                if "teve_outlier_amortecido" in df_merged.columns:
+                    df_merged["teve_outlier_amortecido"] = df_merged["teve_outlier_amortecido"].fillna(False).astype(bool)
+                if "eh_mp" in df_merged.columns:
+                    df_merged["eh_mp"] = df_merged["eh_mp"].fillna(False).astype(bool)
                 df_calc = df_merged.drop(columns=["codigo_lista", "descricao_lista"])
             except Exception as e:
                 st.error(f"❌ Erro ao processar a lista de produtos para cotação: {e}")
@@ -251,21 +267,17 @@ def render_tab_compras(ctx: dict) -> None:
         else:
             z_series = pd.Series(1.28, index=df_calc.index)
 
-        if int(lead_time) > 0 and not df_calc.empty:
-            desvio_saz_s = df_calc.get("desvio_diario", pd.Series(0.0, index=df_calc.index)).fillna(0.0) * fator_saz_sku_s
-            es_bruto_s = z_series * desvio_saz_s * math.sqrt(float(lead_time))
-            teto_es_s = df_calc["giro_diario"] * max(float(lead_time) * 1.5, 15.0)
-            es_final_s = es_bruto_s.clip(lower=0.0).where(df_calc["giro_diario"] > 0.0, 0.0)
-            es_final_s = es_final_s.combine(teto_es_s, min)
-            df_calc["estoque_seguranca"] = es_final_s.apply(
-                lambda x: float(math.ceil(x - 1e-9)) if x > 0.05 else 0.0
-            )
-        else:
-            df_calc["estoque_seguranca"] = 0.0
-
-        df_calc["ponto_pedido"] = (
-            (df_calc["giro_diario"] * float(lead_time)) + df_calc["estoque_seguranca"]
-        ).apply(lambda x: float(math.ceil(x - 1e-9)) if x > 0.05 else 0.0)
+        es_calc_s, pp_calc_s = calcular_es_e_ponto_pedido_compras(
+            giro_diario_s=df_calc["giro_diario"],
+            desvio_diario_s=df_calc.get("desvio_diario", pd.Series(0.0, index=df_calc.index)),
+            fator_saz_s=fator_saz_sku_s,
+            z_series=z_series,
+            lead_time=float(lead_time),
+            eh_mp_s=df_calc.get("eh_mp"),
+            amortecer_outliers=amortecer_outliers_ativo,
+        )
+        df_calc["estoque_seguranca"] = es_calc_s
+        df_calc["ponto_pedido"] = pp_calc_s
 
         dias_totais_nec = float(cobertura_desejada + lead_time)
         df_calc["estoque_ideal"] = (df_calc["giro_diario"] * dias_totais_nec) + df_calc["estoque_seguranca"]
@@ -306,12 +318,16 @@ def render_tab_compras(ctx: dict) -> None:
             dt_ult = str(r.get("data_ult_dia", "-"))
             dt_pico = str(r.get("data_pico_recente", "-"))
             alerta_nf = str(r.get("alerta_nf_nao_refletida", "")).strip()
+            eh_mp_item = bool(r.get("eh_mp", False))
+            teve_amort = bool(r.get("teve_outlier_amortecido", False))
 
             sufixo_saz = (
                 f" | 📅 Saz. {formatar_pct_br((fator_saz_i - 1.0) * 100.0, 0, com_sinal=True)}"
                 if abs(fator_saz_i - 1.0) >= 0.05
                 else ""
             )
+            sufixo_amort = " | 🛡️ Esporádico Amort." if teve_amort else ""
+            sufixo_extra = f"{sufixo_saz}{sufixo_amort}"
             eh_ruptura = (giro_d > 0.0) and ((autonomia <= float(lead_time)) or (saldo_at <= ponto_ped))
             nao_reposto = (saldo_antes <= 0.0) or (saldo_at < (saldo_antes * 0.85))
             proporcao_estoque = (queda_pico / saldo_antes) if saldo_antes > 0 else 1.0
@@ -319,11 +335,21 @@ def render_tab_compras(ctx: dict) -> None:
             # Detecção relativa de pico por SKU via Mediana + MAD (sem limiares fixos 3 e 5)
             sigma_robusto = 1.4826 * mad_d
             limiar_pico_sku = max(mediana_d + (3.5 * sigma_robusto), giro_sem_p * 2.5, giro_d * 2.5, 2.0)
-            eh_pico = (
+            eh_pico_bruto = (
                 (queda_pico >= limiar_pico_sku)
                 and (queda_pico > 0.0)
                 and nao_reposto
                 and ((proporcao_estoque >= 0.30) or (queda_pico > sug_padrao and queda_pico > saldo_at))
+            )
+            eh_pico = deve_aplicar_reforco_pico(
+                eh_pico=eh_pico_bruto,
+                eh_mp=eh_mp_item,
+                teve_outlier_amortecido=teve_amort,
+                saldo_atual=saldo_at,
+                giro_diario=giro_d,
+                autonomia_dias=autonomia,
+                lead_time=float(lead_time),
+                amortecer_outliers=amortecer_outliers_ativo,
             )
             sug_ref = sug_padrao
             if eh_pico:
@@ -340,28 +366,28 @@ def render_tab_compras(ctx: dict) -> None:
             if eh_pico and eh_ruptura:
                 aut_str = "0d" if saldo_at <= 0 else f"{formatar_num_br(autonomia, 1)}d"
                 txt_alerta = (
-                    prefixo_tr + f"🔥 Rupt. ({aut_str}) + 🚨 Pico -{formatar_qtd_br(queda_pico)} ({dt_pico}){sufixo_saz}"
+                    prefixo_tr + f"🔥 Rupt. ({aut_str}) + 🚨 Pico -{formatar_qtd_br(queda_pico)} ({dt_pico}){sufixo_extra}"
                 )
                 return True, True, txt_alerta, sug_ref
             if eh_pico:
                 txt_alerta = (
                     prefixo_tr + f"🚨 Pico -{formatar_qtd_br(queda_pico)} ({dt_pico}) | "
-                    f"Pad.: {formatar_qtd_br(sug_padrao)}{sufixo_saz}"
+                    f"Pad.: {formatar_qtd_br(sug_padrao)}{sufixo_extra}"
                 )
                 return True, False, txt_alerta, sug_ref
             if eh_ruptura:
                 if saldo_at <= 0:
-                    txt_alerta = prefixo_tr + f"🔥 Zerado c/ Giro{sufixo_saz}"
+                    txt_alerta = prefixo_tr + f"🔥 Zerado c/ Giro{sufixo_extra}"
                 elif autonomia <= float(lead_time):
-                    txt_alerta = prefixo_tr + f"🔥 Dura {formatar_num_br(autonomia, 1)}d (≤{lead_time}d){sufixo_saz}"
+                    txt_alerta = prefixo_tr + f"🔥 Dura {formatar_num_br(autonomia, 1)}d (≤{lead_time}d){sufixo_extra}"
                 else:
-                    txt_alerta = prefixo_tr + f"🔥 Ponto Pedido (≤{formatar_qtd_br(ponto_ped)} un.){sufixo_saz}"
+                    txt_alerta = prefixo_tr + f"🔥 Ponto Pedido (≤{formatar_qtd_br(ponto_ped)} un.){sufixo_extra}"
                 return False, True, txt_alerta, sug_ref
             if alerta_nf:
-                return False, False, prefixo_tr + alerta_nf + sufixo_saz, sug_padrao
+                return False, False, prefixo_tr + alerta_nf + sufixo_extra, sug_padrao
             if saida_ult > 0:
-                return False, False, prefixo_tr + f"✔️ -{formatar_qtd_br(saida_ult)} un. ({dt_ult}){sufixo_saz}", sug_padrao
-            return False, False, prefixo_tr + f"➖ Sem saída{sufixo_saz}", sug_padrao
+                return False, False, prefixo_tr + f"✔️ -{formatar_qtd_br(saida_ult)} un. ({dt_ult}){sufixo_extra}", sug_padrao
+            return False, False, prefixo_tr + f"➖ Sem saída{sufixo_extra}", sug_padrao
 
         if not df_calc.empty:
             res_analise = df_calc.apply(_avaliar_ruptura_pico_e_sugestao, axis=1)
@@ -431,11 +457,42 @@ def render_tab_compras(ctx: dict) -> None:
         if filtrar_apenas_picos:
             df_calc = df_calc[df_calc["tem_pico"] == True].copy()
         if arq_lista_cotacao is None and not df_calc.empty:
-            df_calc["_inv_ord"] = df_calc["sugestao_compra"] * df_calc["custo_unitario"]
+            lead_f_ord = float(lead_time)
+            df_calc["_inv_ord"] = (df_calc["sugestao_compra"] * df_calc["custo_unitario"]).fillna(0.0)
+            prios_compra = []
+            ord_autons = []
+            for saldo_i, giro_i, auton_i, pp_i, pico_i in zip(
+                df_calc["saldo_atual"],
+                df_calc["giro_diario"],
+                df_calc["autonomia_dias"],
+                df_calc["ponto_pedido"],
+                df_calc["tem_pico"],
+            ):
+                s_v = float(saldo_i)
+                g_v = float(giro_i)
+                a_v = float(auton_i)
+                pp_v = float(pp_i)
+                if s_v <= 0.0 and g_v > 0.0:
+                    prios_compra.append(0)
+                    ord_autons.append(0.0)
+                elif s_v > 0.0 and g_v > 0.0 and a_v <= lead_f_ord:
+                    prios_compra.append(1)
+                    ord_autons.append(a_v)
+                elif g_v > 0.0 and s_v <= pp_v:
+                    prios_compra.append(2)
+                    ord_autons.append(a_v)
+                elif bool(pico_i):
+                    prios_compra.append(3)
+                    ord_autons.append(0.0)
+                else:
+                    prios_compra.append(4)
+                    ord_autons.append(0.0)
+            df_calc["_prio_compra"] = prios_compra
+            df_calc["_ord_auton"] = ord_autons
             df_compras = df_calc.sort_values(
-                ["tem_ruptura", "tem_pico", "_inv_ord", "descricao"],
-                ascending=[False, False, False, True],
-            ).drop(columns=["_inv_ord"])
+                ["_prio_compra", "_ord_auton", "_inv_ord", "giro_diario", "descricao"],
+                ascending=[True, True, False, False, True],
+            ).drop(columns=["_prio_compra", "_ord_auton", "_inv_ord"])
         else:
             df_compras = df_calc.copy()
         df_compras = df_compras.drop_duplicates(subset=["codigo"], keep="first").reset_index(drop=True)

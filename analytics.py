@@ -1725,6 +1725,99 @@ def auditar_fiscal_permanente_nf_c1_t1(
 # ==============================================================================
 
 
+def calcular_es_e_ponto_pedido_compras(
+    giro_diario_s: pd.Series,
+    desvio_diario_s: pd.Series,
+    fator_saz_s: pd.Series,
+    z_series: pd.Series,
+    lead_time: float,
+    eh_mp_s: pd.Series = None,
+    amortecer_outliers: bool = True,
+) -> tuple[pd.Series, pd.Series]:
+    """
+    Calcula Estoque de Segurança (ES) e Ponto de Pedido (PP) por SKU.
+    Camada 3 (não-MP com amortecer_outliers=True): limita o ES a no máximo
+    1,0 × (giro_dia × lead_time), impedindo PP desproporcional (PP ≤ 2,0 × giro_dia × lead_time).
+    Itens MP ou quando amortecer_outliers=False preservam 100% a regra original.
+    """
+    import math
+
+    idx = giro_diario_s.index
+    lead_f = float(lead_time)
+    giro_s = pd.to_numeric(giro_diario_s, errors="coerce").fillna(0.0).clip(lower=0.0)
+    if eh_mp_s is not None:
+        mp_mask = eh_mp_s.reindex(idx).fillna(False).astype(bool)
+    else:
+        mp_mask = pd.Series(False, index=idx, dtype=bool)
+
+    aplicar_teto_nao_mp = (~mp_mask) if bool(amortecer_outliers) else pd.Series(False, index=idx, dtype=bool)
+
+    if lead_f > 0.0 and len(idx) > 0:
+        desvio_saz_s = pd.to_numeric(desvio_diario_s, errors="coerce").fillna(0.0) * fator_saz_s
+        es_bruto_s = z_series * desvio_saz_s * math.sqrt(lead_f)
+        teto_orig_s = giro_s * max(lead_f * 1.5, 15.0)
+        teto_nao_mp_s = giro_s * lead_f
+        teto_efetivo_s = teto_nao_mp_s.where(aplicar_teto_nao_mp, teto_orig_s)
+        es_cap_s = es_bruto_s.clip(lower=0.0).where(giro_s > 0.0, 0.0).combine(teto_efetivo_s, min)
+        es_ceil_s = es_cap_s.apply(lambda x: float(math.ceil(x - 1e-9)) if x > 0.05 else 0.0)
+        # Para não-MP com amortecimento, evita duplo arredondamento acima de 2×(giro×lead)
+        es_para_pp_s = es_cap_s.where(aplicar_teto_nao_mp, es_ceil_s)
+        pp_raw_s = (giro_s * lead_f) + es_para_pp_s
+        if bool(amortecer_outliers):
+            es_final_s = pd.Series(
+                [
+                    float(math.floor(cap + 1e-9))
+                    if (ap and bruto > teto and teto >= 1.0)
+                    else ce
+                    for ap, bruto, teto, cap, ce in zip(
+                        aplicar_teto_nao_mp, es_bruto_s, teto_nao_mp_s, es_cap_s, es_ceil_s
+                    )
+                ],
+                index=idx,
+            )
+            pp_final_s = pd.Series(
+                [
+                    float(math.floor(min(raw, 2.0 * g * lead_f) + 1e-9))
+                    if (ap and raw > 2.0 * g * lead_f - 1e-9 and (2.0 * g * lead_f) >= 1.0)
+                    else (float(math.ceil(raw - 1e-9)) if raw > 0.05 else 0.0)
+                    for ap, raw, g in zip(aplicar_teto_nao_mp, pp_raw_s, giro_s)
+                ],
+                index=idx,
+            )
+        else:
+            es_final_s = es_ceil_s
+            pp_final_s = pp_raw_s.apply(lambda x: float(math.ceil(x - 1e-9)) if x > 0.05 else 0.0)
+    else:
+        es_final_s = pd.Series(0.0, index=idx, dtype=float)
+        pp_final_s = pd.Series(0.0, index=idx, dtype=float)
+
+    return es_final_s, pp_final_s
+
+
+def deve_aplicar_reforco_pico(
+    eh_pico: bool,
+    eh_mp: bool,
+    teve_outlier_amortecido: bool,
+    saldo_atual: float,
+    giro_diario: float,
+    autonomia_dias: float,
+    lead_time: float,
+    amortecer_outliers: bool = True,
+) -> bool:
+    """
+    Camada 4 — Coerência com Sugestão Reforçada (Pico):
+    Para itens não-MP que tiveram outlier amortecido, NÃO aplica reforço extra de pico
+    se o item não estiver zerado com giro e não estiver em ruptura iminente (autonomia > lead_time).
+    """
+    if not eh_pico:
+        return False
+    if (not amortecer_outliers) or eh_mp or (not teve_outlier_amortecido):
+        return True
+    zerado_com_giro = (float(saldo_atual) <= 0.0) and (float(giro_diario) > 0.0)
+    ruptura_iminente = (float(giro_diario) > 0.0) and (float(autonomia_dias) <= float(lead_time))
+    return zerado_com_giro or ruptura_iminente
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def calcular_motor_giro_sazonal(
     df_estoque: pd.DataFrame,
@@ -1738,6 +1831,8 @@ def calcular_motor_giro_sazonal(
     df_saidas: pd.DataFrame = None,
     grupos_sku_custom: dict = None,
     mp_custom_map: dict = None,
+    amortecer_outliers: bool = True,
+    cobertura_dias: int = None,
 ) -> tuple[pd.DataFrame, int, float]:
     if not df_estoque.empty:
         df_est_sku = df_estoque.groupby("codigo", as_index=False).agg(
@@ -1797,6 +1892,7 @@ def calcular_motor_giro_sazonal(
             "data_pico_recente",
             "saldo_antes_pico",
             "alerta_nf_nao_refletida",
+            "teve_outlier_amortecido",
         ]
     )
     datas_candidatas = set()
@@ -2128,12 +2224,168 @@ def calcular_motor_giro_sazonal(
             saida_sem_pico = (saida_total - queda_bruta_pico_s).clip(lower=0.0)
             alerta_nf_s = nf_nao_refletida_sku.reindex(quedas_por_sku.index).fillna("")
 
+            giro_hist_final_s = saida_total / dias_disponiveis_sku
+            giro_sem_pico_final_s = saida_sem_pico / dias_sem_pico_s
+            desvio_final_s = desvio_diario_s.copy()
+            teve_outlier_amort_s = pd.Series(False, index=quedas_por_sku.index, dtype=bool)
+
+            if bool(amortecer_outliers):
+                mapa_desc_amort = (
+                    dict(zip(df_prod["codigo"], df_prod["descricao"]))
+                    if (df_prod is not None and not df_prod.empty and "descricao" in df_prod.columns)
+                    else {}
+                )
+                mapa_gb_amort = (
+                    dict(zip(df_prod["codigo"], df_prod["giro_base"]))
+                    if (df_prod is not None and not df_prod.empty and "giro_base" in df_prod.columns)
+                    else {}
+                )
+                # Histórico longo (90d–120d) para Camada 1 (Caso B) e Camada 2 (Âncora de janela curta)
+                mapa_giro_longo_mov = {}
+                span_total_dias = 0
+                if datas_todas and pd.notna(dt_max):
+                    dt_min_all = pd.to_datetime(datas_todas[0], format="%Y-%m-%d", errors="coerce")
+                    if pd.notna(dt_min_all):
+                        span_total_dias = int((dt_max - dt_min_all).days) + 1
+                if span_total_dias > max(int(janela_dias), 45) and pd.notna(dt_max):
+                    dias_j_longa = min(120, span_total_dias)
+                    dt_corte_l = (dt_max - pd.Timedelta(days=dias_j_longa)).strftime("%Y-%m-%d")
+                    if df_saidas is not None and not df_saidas.empty and "data" in df_saidas.columns:
+                        df_s_l = df_saidas[df_saidas["data"] >= dt_corte_l]
+                        if not df_s_l.empty:
+                            soma_s_l = df_s_l.groupby("codigo")["qtd_saida"].sum()
+                            mapa_giro_longo_mov = (soma_s_l / float(dias_j_longa)).to_dict()
+
+                cols_hist_trans_set = set(datas_hist[:-1]) if len(datas_hist) >= 2 else set()
+                dias_cobertos_hist = (
+                    sum(float(dias_por_coluna.get(c, 1)) for c in cols_mov if c in cols_hist_trans_set)
+                    if cols_hist_trans_set
+                    else 0.0
+                )
+                dias_fora_hist = max(0.0, float(intervalo_historico_dias) - dias_cobertos_hist)
+                cols_hist_mask_arr = np.array([c in cols_hist_trans_set for c in cols_mov], dtype=bool)
+                div_dias_arr = div_dias_todas.to_numpy(dtype=float)
+                taxas_mat = taxa_diaria_todas_df.to_numpy(dtype=float)
+                mask_disp_mat = mask_com_estoque_ou_venda.to_numpy(dtype=bool)
+                dias_pico_map = dict(zip(quedas_por_sku.index, dias_col_pico_vals))
+
+                giro_hist_vals = giro_hist_final_s.to_numpy(dtype=float).copy()
+                giro_sp_vals = giro_sem_pico_final_s.to_numpy(dtype=float).copy()
+                desvio_vals = desvio_final_s.to_numpy(dtype=float).copy()
+                teve_amort_vals = np.zeros(len(quedas_por_sku.index), dtype=bool)
+                cob_int = int(cobertura_dias) if cobertura_dias is not None else None
+
+                for row_i, cod_i in enumerate(quedas_por_sku.index):
+                    # Regra 2: NUNCA aplicar amortecimento em Matéria-Prima (MP)
+                    if identificar_produto_mp(cod_i, mapa_desc_amort.get(cod_i, ""), grupos_sku_custom, mp_custom_map):
+                        continue
+
+                    mask_r = mask_disp_mat[row_i]
+                    dias_disp_orig_i = float(dias_disponiveis_sku.iloc[row_i])
+                    if len(datas_hist) < 2:
+                        dias_denom_i = max(float(intervalo_historico_dias), dias_disp_orig_i, 1.0)
+                    else:
+                        dias_disp_hist_i = float(np.sum(div_dias_arr[mask_r & cols_hist_mask_arr]))
+                        dias_denom_i = max(dias_disp_orig_i, dias_disp_hist_i + dias_fora_hist, 1.0)
+
+                    vendas_v = taxas_mat[row_i, mask_r]
+                    dias_v = div_dias_arr[mask_r]
+                    dias_zero_extra_i = max(0.0, dias_denom_i - float(np.sum(dias_v)))
+                    pos_v = vendas_v[vendas_v > 0.0]
+                    vol_real_i = float(saida_total.iloc[row_i])
+
+                    taxas_giro_v = vendas_v.copy()
+                    taxas_sigma_v = vendas_v.copy()
+                    teve_amort_i = False
+
+                    # Camada 1 — Caso A: len(pos) >= 3 (20% no excedente p/ giro, clip estrito 0% p/ sigma)
+                    if len(pos_v) >= 3:
+                        med_p = float(np.median(pos_v))
+                        q1_p = float(np.percentile(pos_v, 25))
+                        q3_p = float(np.percentile(pos_v, 75))
+                        iqr_p = q3_p - q1_p
+                        teto_dia_i = max(3.0 * med_p, q3_p + 1.5 * iqr_p, med_p + 2.0)
+                        mask_out_v = taxas_giro_v > teto_dia_i
+                        if mask_out_v.any():
+                            taxas_giro_v = np.where(
+                                mask_out_v,
+                                teto_dia_i + 0.20 * (taxas_giro_v - teto_dia_i),
+                                taxas_giro_v,
+                            )
+                            taxas_sigma_v = np.minimum(taxas_sigma_v, teto_dia_i)
+                            teve_amort_i = True
+
+                    giro_curto_i = float(np.sum(taxas_giro_v * dias_v)) / dias_denom_i
+                    media_clip_i = float(np.sum(taxas_sigma_v * dias_v)) / dias_denom_i
+                    sq_sum_i = (
+                        float(np.sum(((taxas_sigma_v - media_clip_i) ** 2) * dias_v))
+                        + ((0.0 - media_clip_i) ** 2) * dias_zero_extra_i
+                    )
+                    n_int_var_i = int(mask_r.sum()) + (1 if dias_zero_extra_i > 0.0 else 0)
+                    desvio_i = (
+                        float(np.sqrt(sq_sum_i / max(dias_denom_i - 1.0, 1.0)))
+                        if n_int_var_i >= 2
+                        else 0.0
+                    )
+
+                    # Giro de longo prazo (90d–120d ou base_inicial)
+                    gl_mov_i = float(mapa_giro_longo_mov.get(cod_i, 0.0))
+                    gb_i = float(mapa_gb_amort.get(cod_i, 0.0))
+                    if span_total_dias >= 90 and gl_mov_i > 0.0:
+                        giro_longo_i = gl_mov_i
+                    elif span_total_dias > max(int(janela_dias), 45) and gl_mov_i > 0.0:
+                        if gb_i > 0.0:
+                            w_l = min(float(span_total_dias) / 120.0, 1.0)
+                            giro_longo_i = (gl_mov_i * w_l) + (gb_i * (1.0 - w_l))
+                        else:
+                            giro_longo_i = gl_mov_i
+                    else:
+                        giro_longo_i = gb_i
+
+                    # Camada 1 — Caso B: demanda intermitente com poucos dias de venda (1 <= len(pos) <= 4)
+                    if 1 <= len(pos_v) <= 4:
+                        if giro_longo_i > 0.0 and giro_curto_i > (1.8 * giro_longo_i):
+                            giro_curto_i = giro_longo_i + 0.20 * (giro_curto_i - giro_longo_i)
+                            teve_amort_i = True
+                        elif (
+                            giro_longo_i <= 0.0
+                            and len(pos_v) <= 3
+                            and cob_int is not None
+                            and cob_int > int(janela_dias)
+                        ):
+                            giro_max_cob_i = (1.5 * vol_real_i) / float(cob_int)
+                            if giro_curto_i > giro_max_cob_i:
+                                giro_curto_i = giro_max_cob_i
+                                teve_amort_i = True
+
+                    # Camada 2 — Âncora de Janela Curta vs. Cobertura Longa
+                    if (
+                        teve_amort_i
+                        and cob_int is not None
+                        and cob_int > int(janela_dias)
+                        and giro_longo_i > 0.0
+                    ):
+                        giro_curto_i = (0.50 * giro_curto_i) + (0.50 * giro_longo_i)
+
+                    dias_sp_i = max(dias_denom_i - float(dias_pico_map.get(cod_i, 0.0)), 1.0)
+                    giro_sp_i = min(float(saida_sem_pico.iloc[row_i]) / dias_sp_i, giro_curto_i)
+
+                    giro_hist_vals[row_i] = giro_curto_i
+                    giro_sp_vals[row_i] = giro_sp_i
+                    desvio_vals[row_i] = desvio_i
+                    teve_amort_vals[row_i] = teve_amort_i
+
+                giro_hist_final_s = pd.Series(giro_hist_vals, index=quedas_por_sku.index)
+                giro_sem_pico_final_s = pd.Series(giro_sp_vals, index=quedas_por_sku.index)
+                desvio_final_s = pd.Series(desvio_vals, index=quedas_por_sku.index)
+                teve_outlier_amort_s = pd.Series(teve_amort_vals, index=quedas_por_sku.index, dtype=bool)
+
             df_saidas_sku = pd.DataFrame(
                 {
                     "codigo": quedas_por_sku.index,
-                    "giro_historico": (saida_total / dias_disponiveis_sku).values,
-                    "giro_historico_sem_pico": (saida_sem_pico / dias_sem_pico_s).values,
-                    "desvio_diario": desvio_diario_s.values,
+                    "giro_historico": giro_hist_final_s.values,
+                    "giro_historico_sem_pico": giro_sem_pico_final_s.values,
+                    "desvio_diario": desvio_final_s.values,
                     "mediana_diaria": mediana_diaria_s.values,
                     "mad_diario": mad_diario_s.values,
                     "saida_ult_dia": saida_ult_dia_s.values,
@@ -2142,6 +2394,7 @@ def calcular_motor_giro_sazonal(
                     "data_pico_recente": data_pico_fmt_vals,
                     "saldo_antes_pico": saldo_antes_pico_vals,
                     "alerta_nf_nao_refletida": alerta_nf_s.values,
+                    "teve_outlier_amortecido": teve_outlier_amort_s.values,
                 }
             )
     df_calc = df_prod.merge(df_saidas_sku, on="codigo", how="left")
@@ -2156,6 +2409,7 @@ def calcular_motor_giro_sazonal(
     df_calc["data_pico_recente"] = df_calc["data_pico_recente"].fillna("-")
     df_calc["saldo_antes_pico"] = df_calc["saldo_antes_pico"].fillna(0.0)
     df_calc["alerta_nf_nao_refletida"] = df_calc["alerta_nf_nao_refletida"].fillna("")
+    df_calc["teve_outlier_amortecido"] = df_calc["teve_outlier_amortecido"].fillna(False).astype(bool)
     df_calc["giro_ponderado"] = (
         (df_calc["giro_historico"] * peso_historico)
         + (df_calc["giro_base"] * (1.0 - peso_historico))
