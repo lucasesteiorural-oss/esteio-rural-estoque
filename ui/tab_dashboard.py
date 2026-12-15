@@ -20,7 +20,6 @@ from analytics import (
     calcular_motor_giro_sazonal,
     calcular_plano_promocional_fefo,
     resolver_custo_e_t1_temporal_saidas,
-    auditar_descontos_saidas_df,
 )
 from ui.styles import (
     _renderizar_dataframe_selecionavel,
@@ -1303,13 +1302,13 @@ def render_tab_dashboard(ctx: dict) -> None:
                 delta_color="normal" if lucro_liq_periodo >= 0 else "inverse",
             )
 
-            tab_mom, tab_grp_mg, tab_sku_lucro, tab_desc_t1, tab_sku_alerta = st.tabs(
+            tab_mom, tab_grp_mg, tab_sku_lucro, tab_top_fat, tab_top_giro = st.tabs(
                 [
-                    "📆 Consolidado Anual (Compras × CMV × Faturamento × Lucro)" if visao_tempo_margem == "📆 Consolidado Anual" else "📅 Comparativo Mês a Mês (Compras NF × CMV × Faturamento × Lucro)",
-                    "📊 Margem Média por Grupo / Departamento",
-                    "🏆 Top Produtos Campeões de Lucro Líquido",
-                    "🏷️ Descontos > 5% vs. Tabela T1",
-                    "⚠️ Auditoria de Margem Baixa ou Negativa",
+                    "📅 Mês a Mês",
+                    "📊 Margem por Depto",
+                    "🏆 Top Lucro",
+                    "💰 Top Faturamento",
+                    "🚀 Top Maior Giro",
                 ]
             )
 
@@ -1631,221 +1630,407 @@ def render_tab_dashboard(ctx: dict) -> None:
                         key="dl_rentabilidade_skus_bi",
                     )
 
-            with tab_desc_t1:
+            with tab_top_fat:
                 if df_sai_com_fat.empty:
-                    st.info("Importe uma planilha de Saídas com a 4ª coluna (`Valor Total da Proposta`) para auditar os descontos concedidos.")
-                elif not mapa_t1_bi or sum(1 for v in mapa_t1_bi.values() if float(v) > 0) == 0:
-                    st.info("Suba a planilha **Custos & Preços (`C1 + T1`)** na Aba 6 para comparar o Preço Tabela T1 com o Preço Vendido no Balcão.")
+                    st.info("Importe uma planilha de Saídas com a 4ª coluna (`Valor Total da Proposta`) para visualizar o ranking de faturamento.")
                 else:
-                    cd_lim1, cd_lim2 = st.columns([1.2, 2.8])
-                    with cd_lim1:
-                        limite_desc_bi = st.number_input(
-                            "🎯 Alertar descontos acima de (%):",
-                            min_value=1.0,
-                            max_value=50.0,
-                            value=5.0,
-                            step=0.5,
-                            key="bi_limite_desc_t1",
-                            help="O padrão do sistema é até 2,1%. Acima de 5,0%, o item aparece na lista de auditoria.",
-                        )
-                    df_desc_aud_bi = auditar_descontos_saidas_df(
-                        df_saidas_ref=df_sai_com_fat,
-                        df_custos_ref=df_custos_rel,
-                        limite_desconto_pct=float(limite_desc_bi),
-                        df_entradas_ref=df_entradas,
+                    map_saldo_top = (
+                        dict(zip(df_bi_base["codigo"], df_bi_base["saldo_atual"].fillna(0.0)))
+                        if not df_bi_base.empty
+                        else {}
                     )
-                    if df_desc_aud_bi.empty:
-                        st.success(f"✅ Nenhum produto vendido no período selecionado teve desconto acima de {formatar_num_br(limite_desc_bi, 1)}% em relação à Tabela T1!")
-                    else:
-                        df_desc_aud_bi["departamento"] = df_desc_aud_bi["codigo"].map(
-                            lambda c: identificar_departamento_sku(c, grupos_pref_custom, grupos_sku_custom)
+                    map_aut_top = (
+                        dict(zip(df_bi["codigo"], df_bi["autonomia_dias"]))
+                        if not df_bi.empty
+                        else {}
+                    )
+                    df_top_fat = (
+                        df_sai_com_fat.groupby("codigo", as_index=False)
+                        .agg(
+                            descricao=("descricao", "last"),
+                            departamento=("departamento", "last"),
+                            qtd_vendida=("qtd_saida", "sum"),
+                            faturamento=("fat_bruto", "sum"),
+                            cmv=("cmv_total", "sum"),
+                            lucro_liquido=("lucro_liquido", "sum"),
                         )
-                        tot_desc_concedido_rs = float(df_desc_aud_bi["desconto_total_rs"].sum())
-                        tot_cheio_t1_rs = float(df_desc_aud_bi["valor_cheio_t1_total"].sum())
-                        tot_vendido_balcao_rs = float(df_desc_aud_bi["valor_venda"].sum())
-                        with cd_lim2:
-                            st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
-                            st.warning(
-                                f"🏷️ **{formatar_num_br(len(df_desc_aud_bi))} venda(s)** com desconto > {formatar_num_br(limite_desc_bi, 1)}%  |  "
-                                f"Valor Cheio T1: **{formatar_moeda_br(tot_cheio_t1_rs)}** ➔ Vendido: **{formatar_moeda_br(tot_vendido_balcao_rs)}**  |  "
-                                f"Desconto Concedido: **{formatar_moeda_br(tot_desc_concedido_rs)}**"
-                            )
-                        df_desc_bi_exib = df_desc_aud_bi[
-                            [
-                                "data",
-                                "codigo",
-                                "descricao",
-                                "departamento",
-                                "qtd_saida",
-                                "preco_tabela_t1",
-                                "preco_vendido_un",
-                                "desconto_pct",
-                                "desconto_total_rs",
-                                "custo_c1",
-                                "margem_t1_pct",
-                                "margem_real_pct",
-                            ]
-                        ].rename(
-                            columns={
-                                "data": "Data",
-                                "codigo": "Código",
-                                "descricao": "Descrição",
-                                "departamento": "Grupo",
-                                "qtd_saida": "Qtd.",
-                                "preco_tabela_t1": "Preço Tabela T1 (R$)",
-                                "preco_vendido_un": "Preço Vendido Balcão (R$)",
-                                "desconto_pct": "Desconto (%)",
-                                "desconto_total_rs": "Desconto Total (R$)",
-                                "custo_c1": "Custo C1 (R$)",
-                                "margem_t1_pct": "Margem T1 (%)",
-                                "margem_real_pct": "Margem Real (%)",
-                            }
-                        )
-                        st.dataframe(
-                            estilizar_tabela_br(
-                                df_desc_bi_exib,
-                                formatadores={
-                                    "Qtd.": formatar_qtd_br,
-                                    "Preço Tabela T1 (R$)": formatar_moeda_br,
-                                    "Preço Vendido Balcão (R$)": formatar_moeda_br,
-                                    "Desconto (%)": lambda x: f"-{formatar_pct_br(x, 1)}",
-                                    "Desconto Total (R$)": formatar_moeda_br,
-                                    "Custo C1 (R$)": lambda x: "-" if (pd.isna(x) or float(x) <= 0.0) else formatar_moeda_br(x),
-                                    "Margem T1 (%)": lambda x: formatar_pct_br(x, 1),
-                                    "Margem Real (%)": lambda x: formatar_pct_br(x, 1),
-                                },
-                                colunas_esquerda=["Descrição", "Grupo"],
-                            ),
-                            use_container_width=True,
-                            hide_index=True,
-                            height=300,
-                        )
-                        st.download_button(
-                            label="📥 Baixar Auditoria de Descontos vs. Tabela T1 (.xlsx)",
-                            data=gerar_excel_relatorio(df_desc_bi_exib, "Descontos_Acima_5pct"),
-                            file_name=f"Auditoria_Descontos_T1_Esteio_{hoje_br().strftime('%Y-%m-%d')}.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            key="dl_auditoria_descontos_bi",
+                    )
+                    df_top_fat["preco_medio"] = [
+                        (f / q) if q > 0.0 else 0.0
+                        for f, q in zip(df_top_fat["faturamento"], df_top_fat["qtd_vendida"])
+                    ]
+                    df_top_fat["margem_pct"] = [
+                        ((ll / f) * 100.0) if f > 0.0 else 0.0
+                        for ll, f in zip(df_top_fat["lucro_liquido"], df_top_fat["faturamento"])
+                    ]
+                    tot_fat_top = float(df_top_fat["faturamento"].sum())
+                    df_top_fat["pct_receita"] = (
+                        (df_top_fat["faturamento"] / tot_fat_top) * 100.0 if tot_fat_top > 0.0 else 0.0
+                    )
+                    df_top_fat = df_top_fat.sort_values("faturamento", ascending=False).reset_index(drop=True)
+                    df_top_fat["pct_acumulado"] = df_top_fat["pct_receita"].cumsum()
+                    df_top_fat["saldo_atual"] = df_top_fat["codigo"].map(map_saldo_top).fillna(0.0)
+                    df_top_fat["autonomia_dias"] = [
+                        float(map_aut_top[c]) if c in map_aut_top else (0.0 if float(s) <= 0.0 else 9999.0)
+                        for c, s in zip(df_top_fat["codigo"], df_top_fat["saldo_atual"])
+                    ]
+                    df_top_fat["rank"] = range(1, len(df_top_fat) + 1)
+
+                    conc_top10 = float(df_top_fat.head(10)["pct_receita"].sum())
+                    top20_fat = df_top_fat.head(20)
+                    soma_fat_20 = float(top20_fat["faturamento"].sum())
+                    soma_luc_20 = float(top20_fat["lucro_liquido"].sum())
+                    mg_med_top20 = ((soma_luc_20 / soma_fat_20) * 100.0) if soma_fat_20 > 0.0 else 0.0
+                    alerta_est_top20 = int(
+                        ((top20_fat["saldo_atual"] <= 0.0) | (top20_fat["autonomia_dias"] <= float(lead_bi))).sum()
+                    )
+
+                    tf1, tf2, tf3 = st.columns(3)
+                    tf1.metric("🎯 Concentração Top 10", formatar_pct_br(conc_top10, 1), "Do faturamento do período")
+                    tf2.metric("💎 Margem Média Top 20", formatar_pct_br(mg_med_top20, 1), "Margem líquida ponderada")
+                    tf3.metric(
+                        "🚨 Alerta de Estoque (Top 20)",
+                        f"{formatar_num_br(alerta_est_top20)} SKU(s)",
+                        f"Zerados ou ≤ {int(lead_bi)}d de autonomia",
+                        delta_color="inverse" if alerta_est_top20 > 0 else "normal",
+                    )
+
+                    cf_lim1, cf_lim2 = st.columns([1.2, 2.8])
+                    with cf_lim1:
+                        limite_top_fat = st.selectbox(
+                            "Exibir:",
+                            options=["Top 20", "Top 50", "Todos"],
+                            index=0,
+                            key="dash_top_fat_limite",
                         )
 
-            with tab_sku_alerta:
-                if df_sai_com_fat.empty:
-                    st.info("Importe uma planilha de Saídas com a 4ª coluna (`Valor Total da Proposta`) para auditar margens comprimidas.")
+                    df_top15_fat_chart = df_top_fat.head(15).copy()
+                    if not df_top15_fat_chart.empty:
+                        import altair as alt
+
+                        df_top15_fat_chart["faixa_margem"] = [
+                            "≥ 25% (Alta)" if float(m) >= 25.0 else ("15% a 24,9% (Média)" if float(m) >= 15.0 else "< 15% (Baixa)")
+                            for m in df_top15_fat_chart["margem_pct"]
+                        ]
+                        df_top15_fat_chart["rotulo_sku"] = df_top15_fat_chart["descricao"].astype(str).str.slice(0, 38)
+                        chart_top_fat = (
+                            alt.Chart(df_top15_fat_chart)
+                            .mark_bar(cornerRadiusEnd=4)
+                            .encode(
+                                x=alt.X("faturamento:Q", title="Faturamento (R$)"),
+                                y=alt.Y("rotulo_sku:N", sort="-x", title="Produto"),
+                                color=alt.Color(
+                                    "faixa_margem:N",
+                                    title="Margem Líq.",
+                                    scale=alt.Scale(
+                                        domain=["≥ 25% (Alta)", "15% a 24,9% (Média)", "< 15% (Baixa)"],
+                                        range=["#10b981", "#f59e0b", "#ef4444"],
+                                    ),
+                                ),
+                                tooltip=[
+                                    alt.Tooltip("descricao:N", title="Descrição"),
+                                    alt.Tooltip("faturamento:Q", title="Faturamento (R$)", format=",.2f"),
+                                    alt.Tooltip("pct_receita:Q", title="% Receita", format=".1f"),
+                                    alt.Tooltip("lucro_liquido:Q", title="Lucro Líquido (R$)", format=",.2f"),
+                                    alt.Tooltip("margem_pct:Q", title="Margem (%)", format=".1f"),
+                                    alt.Tooltip("saldo_atual:Q", title="Saldo Atual", format=",.2f"),
+                                ],
+                            )
+                            .properties(height=max(260, len(df_top15_fat_chart) * 26))
+                        )
+                        st.altair_chart(chart_top_fat, use_container_width=True)
+
+                    n_fat_lim = 20 if limite_top_fat == "Top 20" else (50 if limite_top_fat == "Top 50" else len(df_top_fat))
+                    df_top_fat_view = df_top_fat.head(n_fat_lim).copy()
+                    df_top_fat_exib = df_top_fat_view[
+                        [
+                            "rank",
+                            "codigo",
+                            "descricao",
+                            "departamento",
+                            "qtd_vendida",
+                            "preco_medio",
+                            "faturamento",
+                            "pct_receita",
+                            "pct_acumulado",
+                            "lucro_liquido",
+                            "margem_pct",
+                            "saldo_atual",
+                            "autonomia_dias",
+                        ]
+                    ].rename(
+                        columns={
+                            "rank": "#",
+                            "codigo": "Código",
+                            "descricao": "Descrição",
+                            "departamento": "Grupo",
+                            "qtd_vendida": "Qtd. Vendida",
+                            "preco_medio": "Preço Médio (R$)",
+                            "faturamento": "Faturamento (R$)",
+                            "pct_receita": "% Receita",
+                            "pct_acumulado": "% Acumulado",
+                            "lucro_liquido": "Lucro Líquido (R$)",
+                            "margem_pct": "Margem (%)",
+                            "saldo_atual": "Saldo Atual",
+                            "autonomia_dias": "Autonomia",
+                        }
+                    )
+                    st.dataframe(
+                        estilizar_tabela_br(
+                            df_top_fat_exib,
+                            formatadores={
+                                "#": lambda x: formatar_num_br(x, 0),
+                                "Qtd. Vendida": formatar_qtd_br,
+                                "Preço Médio (R$)": formatar_moeda_br,
+                                "Faturamento (R$)": formatar_moeda_br,
+                                "% Receita": lambda x: formatar_pct_br(x, 1),
+                                "% Acumulado": lambda x: formatar_pct_br(x, 1),
+                                "Lucro Líquido (R$)": formatar_moeda_br,
+                                "Margem (%)": lambda x: formatar_pct_br(x, 1),
+                                "Saldo Atual": formatar_qtd_br,
+                                "Autonomia": lambda x: "Sem giro" if (pd.isna(x) or float(x) >= 9999.0) else f"{formatar_num_br(x, 0)} d",
+                            },
+                            colunas_esquerda=["Descrição", "Grupo"],
+                        ),
+                        use_container_width=True,
+                        hide_index=True,
+                        height=340,
+                    )
+                    st.download_button(
+                        label="📥 Baixar Top Faturamento (.xlsx)",
+                        data=gerar_excel_relatorio(df_top_fat_exib, "Top_Faturamento"),
+                        file_name=f"Top_Faturamento_Esteio_{hoje_br().strftime('%Y-%m-%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key="btn_dl_dash_top_faturamento",
+                    )
+
+            with tab_top_giro:
+                df_vendas_giro = (
+                    df_sai_sec5[df_sai_sec5["qtd_saida"] > 0].copy()
+                    if not df_sai_sec5.empty
+                    else pd.DataFrame()
+                )
+                if df_vendas_giro.empty:
+                    st.info("Importe planilhas de Saídas / Vendas para visualizar o ranking de produtos com maior giro.")
                 else:
-                    df_sai_pre_reaj_sem_hist = df_sai_com_fat[
-                        (df_sai_com_fat["pre_reajuste"] == True) & (df_sai_com_fat["custo_u"] <= 0)
-                    ].copy()
-
-                    if not df_sai_base_margem.empty:
-                        grp_alerta_sku = (
-                            df_sai_base_margem.groupby("codigo", as_index=False)
-                            .agg(
-                                descricao=("descricao", "last"),
-                                departamento=("departamento", "last"),
-                                qtd_vendida=("qtd_saida", "sum"),
-                                cmv_total=("cmv_total", "sum"),
-                                faturamento=("fat_bruto", "sum"),
-                                lucro_liq=("lucro_liquido", "sum"),
-                            )
+                    modo_giro = st.radio(
+                        "Critério de Giro:",
+                        options=[
+                            "🔥 Frequência (Dias c/ Venda)",
+                            "📦 Volume Físico (Giro/Dia)",
+                            "⚡ Giro de Capital (x)",
+                        ],
+                        index=0,
+                        horizontal=True,
+                        key="dash_top_giro_modo",
+                    )
+                    cg1, cg2, cg3 = st.columns([1.0, 1.4, 1.4])
+                    with cg1:
+                        limite_top_giro = st.selectbox(
+                            "Exibir:",
+                            options=["Top 20", "Top 50", "Todos"],
+                            index=0,
+                            key="dash_top_giro_limite",
                         )
-                        grp_alerta_sku["custo_u"] = (grp_alerta_sku["cmv_total"] / grp_alerta_sku["qtd_vendida"].replace(0.0, float("nan"))).fillna(0.0)
-                        grp_alerta_sku["preco_medio_venda"] = (grp_alerta_sku["faturamento"] / grp_alerta_sku["qtd_vendida"].replace(0.0, float("nan"))).fillna(0.0)
-                        grp_alerta_sku["margem_liq_pct"] = (grp_alerta_sku["lucro_liq"] / grp_alerta_sku["faturamento"]) * 100.0
-                        df_alerta_mg = grp_alerta_sku[grp_alerta_sku["margem_liq_pct"] < 10.0].sort_values(
-                            "lucro_liq", ascending=True
-                        ).reset_index(drop=True)
-                    else:
-                        df_alerta_mg = pd.DataFrame()
-
-                    if df_alerta_mg.empty:
-                        st.success(f"✅ Excelente! Nenhum produto vendido com custo vigente na data teve margem líquida inferior a 10% (impostos: {formatar_num_br(aliq_imp_efetiva, 1)}%).")
-                    else:
-                        df_alerta_mg["status_margem"] = [
-                            "🔴 Prejuízo Líquido (Abaixo de Custo + Impostos)" if float(m) < 0.0 else "🟠 Margem Comprimida (< 10% Líq.)"
-                            for m in df_alerta_mg["margem_liq_pct"]
-                        ]
-                        df_alerta_exib = df_alerta_mg.rename(
-                            columns={
-                                "codigo": "Código",
-                                "descricao": "Descrição",
-                                "departamento": "Grupo",
-                                "status_margem": "Status de Margem",
-                                "qtd_vendida": "Qtd. Vendida",
-                                "custo_u": "Custo Unit. C1 (R$)",
-                                "preco_medio_venda": "Preço Praticado (R$)",
-                                "faturamento": "Faturamento (R$)",
-                                "lucro_liq": "Resultado Líquido (R$)",
-                                "margem_liq_pct": "Margem Líquida (%)",
-                            }
-                        )[
-                            [
-                                "Código",
-                                "Descrição",
-                                "Grupo",
-                                "Status de Margem",
-                                "Qtd. Vendida",
-                                "Custo Unit. C1 (R$)",
-                                "Preço Praticado (R$)",
-                                "Faturamento (R$)",
-                                "Resultado Líquido (R$)",
-                                "Margem Líquida (%)",
-                            ]
-                        ]
-                        st.dataframe(
-                            estilizar_tabela_br(
-                                df_alerta_exib,
-                                formatadores={
-                                    "Qtd. Vendida": formatar_qtd_br,
-                                    "Custo Unit. C1 (R$)": formatar_moeda_br,
-                                    "Preço Praticado (R$)": formatar_moeda_br,
-                                    "Faturamento (R$)": formatar_moeda_br,
-                                    "Resultado Líquido (R$)": formatar_moeda_br,
-                                    "Margem Líquida (%)": lambda x: formatar_pct_br(x, 1),
-                                },
-                                colunas_esquerda=["Descrição", "Grupo", "Status de Margem"],
-                            ),
-                            use_container_width=True,
-                            hide_index=True,
-                            height=280,
+                    with cg2:
+                        st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
+                        ocultar_baratos = st.checkbox(
+                            "Ocultar itens baratos (< R$ 2,00)",
+                            value=False,
+                            key="dash_top_giro_ocultar_baratos",
+                        )
+                    with cg3:
+                        st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
+                        ocultar_mp_giro = st.checkbox(
+                            "Ocultar Matéria-Prima (MP)",
+                            value=False,
+                            key="dash_top_giro_ocultar_mp",
                         )
 
-                    if not df_sai_pre_reaj_sem_hist.empty:
-                        with st.expander(
-                            f"⏳ Vendas Anteriores ao Reajuste de Custo ({formatar_num_br(df_sai_pre_reaj_sem_hist['codigo'].nunique())} SKU(s) — Excluídas do alerta de prejuízo e da base de margem)",
-                            expanded=False,
-                        ):
-                            st.caption(
-                                "Estes itens foram vendidos antes da entrada da NF reajustada e ainda não possuíam custo anterior gravado; "
-                                "por isso o sistema os exclui da base de margem e não aplica o custo novo retroativamente."
+                    map_saldo_giro = (
+                        dict(zip(df_bi_base["codigo"], df_bi_base["saldo_atual"].fillna(0.0)))
+                        if not df_bi_base.empty
+                        else {}
+                    )
+                    map_aut_giro = (
+                        dict(zip(df_bi["codigo"], df_bi["autonomia_dias"]))
+                        if not df_bi.empty
+                        else {}
+                    )
+                    total_dias_ativos = max(1, int(df_vendas_giro["data"].nunique()))
+                    dts_giro = pd.to_datetime(df_vendas_giro["data"], errors="coerce").dropna()
+                    dias_corridos_periodo = (
+                        max(1, int((dts_giro.max() - dts_giro.min()).days) + 1)
+                        if not dts_giro.empty
+                        else total_dias_ativos
+                    )
+
+                    df_top_giro = (
+                        df_vendas_giro.groupby("codigo", as_index=False)
+                        .agg(
+                            descricao=("descricao", "last"),
+                            departamento=("departamento", "last"),
+                            dias_com_venda=("data", "nunique"),
+                            qtd_vendida=("qtd_saida", "sum"),
+                            faturamento=("fat_bruto", "sum"),
+                            cmv_periodo=("cmv_total", "sum"),
+                        )
+                    )
+                    df_top_giro["preco_medio"] = [
+                        (f / q) if q > 0.0 else 0.0
+                        for f, q in zip(df_top_giro["faturamento"], df_top_giro["qtd_vendida"])
+                    ]
+                    df_top_giro["eh_mp"] = [
+                        identificar_produto_mp(cod, desc, grupos_sku_custom, mp_custom_map)
+                        for cod, desc in zip(df_top_giro["codigo"], df_top_giro["descricao"])
+                    ]
+                    if ocultar_baratos:
+                        df_top_giro = df_top_giro[df_top_giro["preco_medio"] >= 2.0].copy()
+                    if ocultar_mp_giro:
+                        df_top_giro = df_top_giro[~df_top_giro["eh_mp"]].copy()
+
+                    if df_top_giro.empty:
+                        st.info("Nenhum produto encontrado com os filtros selecionados.")
+                    else:
+                        df_top_giro["pct_dias_ativos"] = (df_top_giro["dias_com_venda"] / float(total_dias_ativos)) * 100.0
+                        df_top_giro["giro_dia"] = df_top_giro["qtd_vendida"] / float(dias_corridos_periodo)
+                        df_top_giro["saldo_atual"] = df_top_giro["codigo"].map(map_saldo_giro).fillna(0.0)
+                        df_top_giro["custo_u_ref"] = df_top_giro["codigo"].map(mapa_custo_bi).fillna(0.0)
+                        df_top_giro["capital_atual"] = df_top_giro["saldo_atual"].clip(lower=0.0) * df_top_giro["custo_u_ref"]
+                        df_top_giro["indice_giro_capital"] = [
+                            (float(cmv_p) / float(cap)) if (float(cap) > 0.0 and pd.notna(cmv_p) and pd.notna(cap)) else 0.0
+                            for cmv_p, cap in zip(df_top_giro["cmv_periodo"], df_top_giro["capital_atual"])
+                        ]
+                        df_top_giro["autonomia_dias"] = [
+                            float(map_aut_giro[c]) if c in map_aut_giro else (0.0 if float(s) <= 0.0 else 9999.0)
+                            for c, s in zip(df_top_giro["codigo"], df_top_giro["saldo_atual"])
+                        ]
+                        df_top_giro["status_estoque"] = [
+                            "🔥 Zerado" if float(s) <= 0.0 else (
+                                "🔥 Ruptura" if float(a) <= float(lead_bi) else (
+                                    "⚠️ Atenção" if float(a) <= float(lead_bi) * 2.0 else "✅ OK"
+                                )
                             )
-                            df_pr_exib = df_sai_pre_reaj_sem_hist.copy()
-                            df_pr_exib["preco_praticado"] = (df_pr_exib["fat_bruto"] / df_pr_exib["qtd_saida"].replace(0.0, float("nan"))).fillna(0.0)
-                            df_pr_exib["custo_atual_ref"] = df_pr_exib["codigo"].map(mapa_custo_bi).fillna(0.0)
-                            df_pr_tab = df_pr_exib[
-                                ["data", "codigo", "descricao", "qtd_saida", "preco_praticado", "fat_bruto", "custo_atual_ref", "motivo_temporal"]
+                            for s, a in zip(df_top_giro["saldo_atual"], df_top_giro["autonomia_dias"])
+                        ]
+
+                        if modo_giro.startswith("🔥"):
+                            df_top_giro = df_top_giro.sort_values(
+                                ["dias_com_venda", "faturamento"], ascending=[False, False]
+                            ).reset_index(drop=True)
+                            col_metrica_giro = "dias_com_venda"
+                            titulo_eixo_giro = "Dias c/ Venda"
+                            fmt_eixo_giro = ",.0f"
+                        elif modo_giro.startswith("📦"):
+                            df_top_giro = df_top_giro.sort_values(
+                                ["giro_dia", "qtd_vendida"], ascending=[False, False]
+                            ).reset_index(drop=True)
+                            col_metrica_giro = "giro_dia"
+                            titulo_eixo_giro = "Giro/Dia (un)"
+                            fmt_eixo_giro = ",.2f"
+                        else:
+                            df_top_giro = df_top_giro[df_top_giro["capital_atual"] > 0.0].sort_values(
+                                ["indice_giro_capital", "faturamento"], ascending=[False, False]
+                            ).reset_index(drop=True)
+                            col_metrica_giro = "indice_giro_capital"
+                            titulo_eixo_giro = "Índice de Giro (x)"
+                            fmt_eixo_giro = ",.2f"
+
+                        if df_top_giro.empty:
+                            st.info("Nenhum produto com capital em estoque positivo encontrado para calcular o Giro de Capital.")
+                        else:
+                            df_top_giro["rank"] = range(1, len(df_top_giro) + 1)
+                            df_top15_giro_chart = df_top_giro.head(15).copy()
+                            import altair as alt
+
+                            df_top15_giro_chart["rotulo_sku"] = df_top15_giro_chart["descricao"].astype(str).str.slice(0, 38)
+                            chart_top_giro = (
+                                alt.Chart(df_top15_giro_chart)
+                                .mark_bar(cornerRadiusEnd=4)
+                                .encode(
+                                    x=alt.X(f"{col_metrica_giro}:Q", title=titulo_eixo_giro),
+                                    y=alt.Y("rotulo_sku:N", sort="-x", title="Produto"),
+                                    color=alt.Color(
+                                        "status_estoque:N",
+                                        title="Status Estoque",
+                                        scale=alt.Scale(
+                                            domain=["🔥 Zerado", "🔥 Ruptura", "⚠️ Atenção", "✅ OK"],
+                                            range=["#ef4444", "#ef4444", "#f59e0b", "#10b981"],
+                                        ),
+                                    ),
+                                    tooltip=[
+                                        alt.Tooltip("descricao:N", title="Descrição"),
+                                        alt.Tooltip("dias_com_venda:Q", title="Dias c/ Venda", format=",.0f"),
+                                        alt.Tooltip("giro_dia:Q", title="Giro/Dia", format=",.2f"),
+                                        alt.Tooltip("indice_giro_capital:Q", title="Índice Giro (x)", format=",.2f"),
+                                        alt.Tooltip("faturamento:Q", title="Faturamento (R$)", format=",.2f"),
+                                        alt.Tooltip("saldo_atual:Q", title="Saldo Atual", format=",.2f"),
+                                        alt.Tooltip("status_estoque:N", title="Status Estoque"),
+                                    ],
+                                )
+                                .properties(height=max(260, len(df_top15_giro_chart) * 26))
+                            )
+                            st.altair_chart(chart_top_giro, use_container_width=True)
+
+                            n_giro_lim = 20 if limite_top_giro == "Top 20" else (50 if limite_top_giro == "Top 50" else len(df_top_giro))
+                            df_top_giro_view = df_top_giro.head(n_giro_lim).copy()
+                            df_top_giro_exib = df_top_giro_view[
+                                [
+                                    "rank",
+                                    "codigo",
+                                    "descricao",
+                                    "departamento",
+                                    "dias_com_venda",
+                                    "pct_dias_ativos",
+                                    "qtd_vendida",
+                                    "giro_dia",
+                                    "faturamento",
+                                    "indice_giro_capital",
+                                    "saldo_atual",
+                                    "autonomia_dias",
+                                    "status_estoque",
+                                ]
                             ].rename(
                                 columns={
-                                    "data": "Data Venda",
+                                    "rank": "#",
                                     "codigo": "Código",
                                     "descricao": "Descrição",
-                                    "qtd_saida": "Qtd. Vendida",
-                                    "preco_praticado": "Preço Vendido (R$)",
-                                    "fat_bruto": "Faturamento (R$)",
-                                    "custo_atual_ref": "Custo C1 Atual (R$)",
-                                    "motivo_temporal": "Diagnóstico Temporal",
+                                    "departamento": "Grupo",
+                                    "dias_com_venda": "Dias c/ Venda",
+                                    "pct_dias_ativos": "% Dias Ativos",
+                                    "qtd_vendida": "Qtd. Vendida",
+                                    "giro_dia": "Giro/Dia",
+                                    "faturamento": "Faturamento (R$)",
+                                    "indice_giro_capital": "Índice Giro (x)",
+                                    "saldo_atual": "Saldo Atual",
+                                    "autonomia_dias": "Autonomia",
+                                    "status_estoque": "Status Estoque",
                                 }
                             )
                             st.dataframe(
                                 estilizar_tabela_br(
-                                    df_pr_tab,
+                                    df_top_giro_exib,
                                     formatadores={
+                                        "#": lambda x: formatar_num_br(x, 0),
+                                        "Dias c/ Venda": lambda x: formatar_num_br(x, 0),
+                                        "% Dias Ativos": lambda x: formatar_pct_br(x, 1),
                                         "Qtd. Vendida": formatar_qtd_br,
-                                        "Preço Vendido (R$)": formatar_moeda_br,
+                                        "Giro/Dia": lambda x: formatar_num_br(x, 2),
                                         "Faturamento (R$)": formatar_moeda_br,
-                                        "Custo C1 Atual (R$)": formatar_moeda_br,
+                                        "Índice Giro (x)": lambda x: f"{formatar_num_br(x, 2)}x",
+                                        "Saldo Atual": formatar_qtd_br,
+                                        "Autonomia": lambda x: "Sem giro" if (pd.isna(x) or float(x) >= 9999.0) else f"{formatar_num_br(x, 0)} d",
                                     },
-                                    colunas_esquerda=["Descrição", "Diagnóstico Temporal"],
+                                    colunas_esquerda=["Descrição", "Grupo", "Status Estoque"],
                                 ),
                                 use_container_width=True,
                                 hide_index=True,
+                                height=340,
+                            )
+                            st.download_button(
+                                label="📥 Baixar Top Maior Giro (.xlsx)",
+                                data=gerar_excel_relatorio(df_top_giro_exib, "Top_Maior_Giro"),
+                                file_name=f"Top_Maior_Giro_Esteio_{hoje_br().strftime('%Y-%m-%d')}.xlsx",
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                key="btn_dl_dash_top_giro",
                             )

@@ -19,6 +19,7 @@ from parsers import (
 from analytics import (
     auditar_descontos_saidas_df,
     auditar_fiscal_permanente_nf_c1_t1,
+    resolver_custo_e_t1_temporal_saidas,
 )
 
 
@@ -524,3 +525,268 @@ def render_tab_auditoria(ctx: dict) -> None:
                     hide_index=True,
                     height=320,
                 )
+
+    st.markdown("---")
+    st.markdown("#### 6. ⚠️ Auditoria de Margem Baixa ou Negativa")
+    st.caption(
+        "Audita SKUs vendidos abaixo da margem líquida desejada ou com prejuízo real (custo temporal + impostos), "
+        "com filtro anti-ruído para ocultar centavos de itens baratos e proteção para vendas anteriores a reajustes de custo."
+    )
+    if df_saidas.empty:
+        st.info("Importe planilhas de Saídas / Vendas na Aba 6 para auditar margens comprimidas ou negativas.")
+    else:
+        am1, am2, am3, am4 = st.columns([1.2, 1.2, 1.4, 1.0])
+        with am1:
+            periodo_margem_aud = st.selectbox(
+                "📅 Período de análise:",
+                options=["Últimos 30 dias", "Últimos 60 dias", "Últimos 90 dias", "Todo o Histórico"],
+                index=0,
+                key="aud_margem_periodo",
+            )
+        with am2:
+            limite_margem_aud = st.number_input(
+                "⚠️ Alertar margem líquida abaixo de (%):",
+                min_value=-50.0,
+                max_value=50.0,
+                value=10.0,
+                step=1.0,
+                key="aud_margem_limite_pct",
+            )
+        with am3:
+            impacto_min_aud = st.number_input(
+                "🔇 Ignorar impacto financeiro menor que (R$):",
+                min_value=0.0,
+                value=20.0,
+                step=5.0,
+                key="aud_margem_impacto_min",
+                help="Filtra ruídos de centavos em itens baratos (ex.: parafusos). Deixe 0,00 para ver todas as ocorrências.",
+            )
+        with am4:
+            aliq_imp_aud = st.number_input(
+                "🏛️ Alíquota de Impostos (%):",
+                min_value=0.0,
+                max_value=40.0,
+                value=0.0,
+                step=0.5,
+                key="aud_margem_aliq_imp",
+            )
+
+        df_sai_mg_aud = df_saidas.copy()
+        if "valor_venda" not in df_sai_mg_aud.columns:
+            df_sai_mg_aud["valor_venda"] = 0.0
+        if periodo_margem_aud != "Todo o Histórico":
+            dias_win_mg = 30 if periodo_margem_aud == "Últimos 30 dias" else (60 if periodo_margem_aud == "Últimos 60 dias" else 90)
+            dt_sai_mg = converter_datas_deterministico(df_sai_mg_aud["data"])
+            df_sai_mg_valid = df_sai_mg_aud[dt_sai_mg.notna()].copy()
+            if not df_sai_mg_valid.empty:
+                df_sai_mg_valid["_dt_ts"] = dt_sai_mg[dt_sai_mg.notna()]
+                dt_max_mg = max(pd.Timestamp(hoje_br()), df_sai_mg_valid["_dt_ts"].max())
+                dt_corte_mg = dt_max_mg - pd.Timedelta(days=int(dias_win_mg))
+                df_sai_mg_aud = df_sai_mg_valid[df_sai_mg_valid["_dt_ts"] >= dt_corte_mg].drop(columns=["_dt_ts"]).copy()
+            else:
+                df_sai_mg_aud = df_sai_mg_valid
+
+        if df_sai_mg_aud.empty:
+            st.info("Nenhuma saída registrada no período selecionado.")
+        else:
+            df_sai_mg_aud = resolver_custo_e_t1_temporal_saidas(
+                df_saidas_ref=df_sai_mg_aud,
+                df_custos_ref=df_custos_rel,
+                df_entradas_ref=df_entradas,
+            )
+            df_sai_mg_aud["custo_u"] = df_sai_mg_aud["custo_u_efetivo"].fillna(0.0)
+            df_sai_mg_aud["cmv_total"] = df_sai_mg_aud["qtd_saida"] * df_sai_mg_aud["custo_u"]
+            df_sai_mg_aud["fat_bruto"] = df_sai_mg_aud["valor_venda"].fillna(0.0)
+            df_sai_mg_aud["imposto_est"] = df_sai_mg_aud["fat_bruto"] * (float(aliq_imp_aud) / 100.0)
+            df_sai_mg_aud["lucro_liquido"] = df_sai_mg_aud["fat_bruto"] - df_sai_mg_aud["imposto_est"] - df_sai_mg_aud["cmv_total"]
+
+            df_sai_fat_aud = df_sai_mg_aud[df_sai_mg_aud["fat_bruto"] > 0.0].copy()
+            if df_sai_fat_aud.empty:
+                st.info("As saídas do período selecionado não possuem `Valor Total da Proposta` > R$ 0,00 para auditar margem.")
+            else:
+                df_sai_pre_reaj_aud = df_sai_fat_aud[
+                    (df_sai_fat_aud["pre_reajuste"] == True) & (df_sai_fat_aud["custo_u"] <= 0.0)
+                ].copy()
+                df_sai_base_aud = df_sai_fat_aud[df_sai_fat_aud["custo_u"] > 0.0].copy()
+
+                if not df_sai_base_aud.empty:
+                    df_sai_base_aud["departamento"] = df_sai_base_aud["codigo"].map(
+                        lambda c: identificar_departamento_sku(c, grupos_pref_custom, grupos_sku_custom)
+                    )
+                    grp_aud_mg = (
+                        df_sai_base_aud.groupby("codigo", as_index=False)
+                        .agg(
+                            descricao=("descricao", "last"),
+                            departamento=("departamento", "last"),
+                            qtd_vendida=("qtd_saida", "sum"),
+                            cmv_total=("cmv_total", "sum"),
+                            faturamento=("fat_bruto", "sum"),
+                            resultado_liquido=("lucro_liquido", "sum"),
+                        )
+                    )
+                    grp_aud_mg["custo_u"] = (grp_aud_mg["cmv_total"] / grp_aud_mg["qtd_vendida"].replace(0.0, float("nan"))).fillna(0.0)
+                    grp_aud_mg["preco_medio_venda"] = (grp_aud_mg["faturamento"] / grp_aud_mg["qtd_vendida"].replace(0.0, float("nan"))).fillna(0.0)
+                    grp_aud_mg["margem_liq_pct"] = (grp_aud_mg["resultado_liquido"] / grp_aud_mg["faturamento"]) * 100.0
+                    df_aud_mg_todos = grp_aud_mg[grp_aud_mg["margem_liq_pct"] < float(limite_margem_aud)].copy()
+                else:
+                    df_aud_mg_todos = pd.DataFrame()
+
+                if df_aud_mg_todos.empty:
+                    st.success(
+                        f"✅ Excelente! Nenhum produto vendido com custo vigente no período teve margem líquida inferior a "
+                        f"{formatar_num_br(limite_margem_aud, 1)}% (impostos: {formatar_num_br(aliq_imp_aud, 1)}%)."
+                    )
+                else:
+                    if float(impacto_min_aud) > 0.0:
+                        mask_relevante = [
+                            (abs(float(res)) >= float(impacto_min_aud)) if float(mg) < 0.0 else (float(fat) >= float(impacto_min_aud) * 5.0)
+                            for res, mg, fat in zip(
+                                df_aud_mg_todos["resultado_liquido"],
+                                df_aud_mg_todos["margem_liq_pct"],
+                                df_aud_mg_todos["faturamento"],
+                            )
+                        ]
+                        df_aud_mg_filt = df_aud_mg_todos[mask_relevante].copy()
+                        qtd_ruido_ocultos = len(df_aud_mg_todos) - len(df_aud_mg_filt)
+                    else:
+                        df_aud_mg_filt = df_aud_mg_todos.copy()
+                        qtd_ruido_ocultos = 0
+
+                    df_aud_mg_filt = df_aud_mg_filt.sort_values("resultado_liquido", ascending=True).reset_index(drop=True)
+
+                    df_prej_aud = df_aud_mg_filt[df_aud_mg_filt["margem_liq_pct"] < 0.0]
+                    qtd_prej_aud = len(df_prej_aud)
+                    tot_prej_rs_aud = float(df_prej_aud["resultado_liquido"].sum()) if not df_prej_aud.empty else 0.0
+                    qtd_mg_baixa_aud = int((df_aud_mg_filt["margem_liq_pct"] >= 0.0).sum())
+
+                    ra1, ra2, ra3 = st.columns(3)
+                    ra1.metric(
+                        "🔴 SKUs em Prejuízo",
+                        formatar_num_br(qtd_prej_aud),
+                        "Margem líquida < 0%" if qtd_prej_aud > 0 else "Sem prejuízos relevantes",
+                        delta_color="inverse" if qtd_prej_aud > 0 else "normal",
+                    )
+                    ra2.metric(
+                        "💸 Prejuízo Total (R$)",
+                        formatar_moeda_br(tot_prej_rs_aud),
+                        "Soma dos resultados negativos",
+                        delta_color="inverse" if tot_prej_rs_aud < 0 else "normal",
+                    )
+                    ra3.metric(
+                        "🟠 SKUs em Margem Baixa",
+                        formatar_num_br(qtd_mg_baixa_aud),
+                        f"Entre 0% e {formatar_num_br(limite_margem_aud, 1)}%",
+                    )
+
+                    if qtd_ruido_ocultos > 0:
+                        st.caption(
+                            f"🔇 {formatar_num_br(qtd_ruido_ocultos)} item(ns) de centavos/baixo impacto foram ocultados pelo filtro "
+                            f"(mínimo R$ {formatar_num_br(impacto_min_aud, 2)} de prejuízo ou R$ {formatar_num_br(impacto_min_aud * 5.0, 2)} de faturamento)."
+                        )
+
+                    if df_aud_mg_filt.empty:
+                        st.success("✅ Nenhuma ocorrência relevante após aplicar o filtro anti-ruído.")
+                    else:
+                        df_aud_mg_filt["status_margem"] = [
+                            "🔴 Prejuízo Líquido (Abaixo de Custo + Impostos)"
+                            if float(m) < 0.0
+                            else f"🟠 Margem Comprimida (< {formatar_num_br(limite_margem_aud, 1)}% Líq.)"
+                            for m in df_aud_mg_filt["margem_liq_pct"]
+                        ]
+                        df_aud_mg_exib = df_aud_mg_filt.rename(
+                            columns={
+                                "codigo": "Código",
+                                "descricao": "Descrição",
+                                "departamento": "Grupo",
+                                "status_margem": "Status de Margem",
+                                "qtd_vendida": "Qtd. Vendida",
+                                "custo_u": "Custo Unit. C1 (R$)",
+                                "preco_medio_venda": "Preço Praticado (R$)",
+                                "faturamento": "Faturamento (R$)",
+                                "resultado_liquido": "Resultado Líquido (R$)",
+                                "margem_liq_pct": "Margem Líquida (%)",
+                            }
+                        )[
+                            [
+                                "Código",
+                                "Descrição",
+                                "Grupo",
+                                "Status de Margem",
+                                "Qtd. Vendida",
+                                "Custo Unit. C1 (R$)",
+                                "Preço Praticado (R$)",
+                                "Faturamento (R$)",
+                                "Resultado Líquido (R$)",
+                                "Margem Líquida (%)",
+                            ]
+                        ]
+                        st.dataframe(
+                            estilizar_tabela_br(
+                                df_aud_mg_exib,
+                                formatadores={
+                                    "Qtd. Vendida": formatar_qtd_br,
+                                    "Custo Unit. C1 (R$)": formatar_moeda_br,
+                                    "Preço Praticado (R$)": formatar_moeda_br,
+                                    "Faturamento (R$)": formatar_moeda_br,
+                                    "Resultado Líquido (R$)": formatar_moeda_br,
+                                    "Margem Líquida (%)": lambda x: formatar_pct_br(x, 1),
+                                },
+                                colunas_esquerda=["Descrição", "Grupo", "Status de Margem"],
+                            ),
+                            use_container_width=True,
+                            hide_index=True,
+                            height=320,
+                        )
+                        st.download_button(
+                            label="📥 Baixar Auditoria de Margem Baixa ou Negativa (.xlsx)",
+                            data=gerar_excel_relatorio(df_aud_mg_exib, "Auditoria_Margem_Baixa"),
+                            file_name=f"Auditoria_Margem_Baixa_{hoje_br().strftime('%Y-%m-%d')}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            key="btn_dl_aud_margem_baixa",
+                        )
+
+                if not df_sai_pre_reaj_aud.empty:
+                    mapa_custo_aud = (
+                        dict(zip(df_custos_rel["codigo"], df_custos_rel["custo_unitario"]))
+                        if not df_custos_rel.empty
+                        else {}
+                    )
+                    with st.expander(
+                        f"⏳ Vendas Anteriores ao Reajuste de Custo ({formatar_num_br(df_sai_pre_reaj_aud['codigo'].nunique())} SKU(s) — Excluídas do alerta de prejuízo e da base de margem)",
+                        expanded=False,
+                    ):
+                        st.caption(
+                            "Estes itens foram vendidos antes da entrada da NF reajustada e ainda não possuíam custo anterior gravado; "
+                            "por isso o sistema os exclui da base de margem e não aplica o custo novo retroativamente."
+                        )
+                        df_pr_aud = df_sai_pre_reaj_aud.copy()
+                        df_pr_aud["preco_praticado"] = (df_pr_aud["fat_bruto"] / df_pr_aud["qtd_saida"].replace(0.0, float("nan"))).fillna(0.0)
+                        df_pr_aud["custo_atual_ref"] = df_pr_aud["codigo"].map(mapa_custo_aud).fillna(0.0)
+                        df_pr_aud_tab = df_pr_aud[
+                            ["data", "codigo", "descricao", "qtd_saida", "preco_praticado", "fat_bruto", "custo_atual_ref", "motivo_temporal"]
+                        ].rename(
+                            columns={
+                                "data": "Data Venda",
+                                "codigo": "Código",
+                                "descricao": "Descrição",
+                                "qtd_saida": "Qtd. Vendida",
+                                "preco_praticado": "Preço Vendido (R$)",
+                                "fat_bruto": "Faturamento (R$)",
+                                "custo_atual_ref": "Custo C1 Atual (R$)",
+                                "motivo_temporal": "Diagnóstico Temporal",
+                            }
+                        )
+                        st.dataframe(
+                            estilizar_tabela_br(
+                                df_pr_aud_tab,
+                                formatadores={
+                                    "Qtd. Vendida": formatar_qtd_br,
+                                    "Preço Vendido (R$)": formatar_moeda_br,
+                                    "Faturamento (R$)": formatar_moeda_br,
+                                    "Custo C1 Atual (R$)": formatar_moeda_br,
+                                },
+                                colunas_esquerda=["Descrição", "Diagnóstico Temporal"],
+                            ),
+                            use_container_width=True,
+                            hide_index=True,
+                        )

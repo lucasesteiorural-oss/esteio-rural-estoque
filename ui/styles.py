@@ -134,8 +134,16 @@ def aplicar_tema_obsidian_bento() -> None:
             background: linear-gradient(145deg, rgba(22, 27, 44, 0.90) 0%, rgba(14, 18, 30, 0.95) 100%);
             border: 1px solid rgba(148, 163, 184, 0.16);
             border-radius: 16px;
-            padding: 14px 18px;
+            padding: 12px 14px !important;
             box-shadow: 0 8px 24px rgba(0, 0, 0, 0.40);
+        }
+        div[data-testid="stMetricValue"],
+        div[data-testid="stMetricValue"] > div {
+            font-size: clamp(1.05rem, 1.45vw, 1.55rem) !important;
+            line-height: 1.25 !important;
+            white-space: nowrap !important;
+            overflow: visible !important;
+            text-overflow: clip !important;
         }
         /* Botões Primários com Gradiente Roxo/Indigo Neon */
         .stButton > button[kind="primary"], .stDownloadButton > button[kind="primary"] {
