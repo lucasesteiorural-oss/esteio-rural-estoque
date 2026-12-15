@@ -98,6 +98,7 @@ MAPA_SINONIMOS = {
     "saldo_geral": [
         "saldo_geral",
         "saldogeral",
+        "sald_pro",
         "quantidade_do_saldo_inicial_dos_produtos_no_controle_de_saldo",
         "quantidade_do_saldo_inicial",
         "saldo_inicial",
@@ -126,6 +127,8 @@ MAPA_SINONIMOS = {
     ],
     "lote": [
         "lote",
+        "lote_lot",
+        "codigo_do_lote_do_produto",
         "codigo_do_lote",
         "cod_lote",
         "codigo_lote",
@@ -145,6 +148,7 @@ MAPA_SINONIMOS = {
     ],
     "validade": [
         "validade",
+        "vali_lot",
         "validade_tempo_germinacao",
         "data_de_validade_germinacao_do_lote",
         "data_validade_germinacao_do_lote",
@@ -579,6 +583,17 @@ def restaurar_tipos(
 # ==============================================================================
 # 4. ESTRUTURAÇÃO DE DATAFRAMES, COMPACTAÇÃO, PODA E AUTO-DESPERTAR
 # ==============================================================================
+def _cabecalho_compativel_estoque(col_alvo: str, norm: str) -> bool:
+    """Impede colisões entre código do produto, código do lote e saldos na planilha de estoque."""
+    if col_alvo == "codigo":
+        return "lote" not in norm and "lot" not in norm
+    if col_alvo == "lote":
+        return not any(t in norm for t in ("sald", "saldo", "qtd", "quant"))
+    if col_alvo == "saldo_geral":
+        return "lote" not in norm and "lot" not in norm
+    return True
+
+
 def estruturar_dataframe_bruto(
     df: pd.DataFrame,
     nome_aba: str,
@@ -600,7 +615,11 @@ def estruturar_dataframe_bruto(
         for sin in sinonimos:
             encontrada = None
             for col_orig, norm in cols_norm.items():
-                if col_orig not in colunas_orig_usadas and norm == sin:
+                if col_orig in colunas_orig_usadas:
+                    continue
+                if aba_esquema == "estoque_atual" and not _cabecalho_compativel_estoque(col_alvo, norm):
+                    continue
+                if norm == sin:
                     encontrada = col_orig
                     break
             if encontrada is not None:
