@@ -34,6 +34,125 @@ from analytics import (
 )
 
 
+def _calcular_curva_abc_hibrida(
+    df_base: pd.DataFrame,
+    df_saidas: pd.DataFrame,
+    mp_custom_map: dict | None = None,
+) -> pd.DataFrame:
+    """Calcula Curva ABC Híbrida (giro financeiro + chamariz + trava anti-esporádico) e _score_relevancia."""
+    out = df_base.copy()
+    if out.empty:
+        out["curva_abc"] = pd.Series(dtype=str)
+        out["_score_relevancia"] = pd.Series(dtype=float)
+        return out
+
+    giro_s = pd.to_numeric(out.get("giro_diario", 0.0), errors="coerce").fillna(0.0).clip(lower=0.0)
+    custo_s = pd.to_numeric(out.get("custo_unitario", 0.0), errors="coerce").fillna(0.0)
+    if "preco_tabela" in out.columns:
+        preco_s = pd.to_numeric(out["preco_tabela"], errors="coerce").fillna(0.0)
+    else:
+        preco_s = pd.Series(0.0, index=out.index)
+    valor_unit = custo_s.where(custo_s > 0.0, preco_s.where(preco_s > 0.0, 0.0))
+    impacto_diario = (giro_s * valor_unit).clip(lower=0.0)
+
+    curva_base = pd.Series("C", index=out.index, dtype=object)
+    mask_pos = impacto_diario > 0.0
+    total_imp = float(impacto_diario[mask_pos].sum())
+    if total_imp > 0.0:
+        imp_ord = impacto_diario[mask_pos].sort_values(ascending=False)
+        pct_acum = imp_ord.cumsum() / total_imp
+        curvas_pos = pd.Series("C", index=imp_ord.index, dtype=object)
+        curvas_pos[pct_acum <= 0.95] = "B"
+        curvas_pos[pct_acum <= 0.80] = "A"
+        curva_base.loc[curvas_pos.index] = curvas_pos
+
+    if "eh_mp" in out.columns:
+        eh_mp_s = out["eh_mp"].fillna(False).astype(bool)
+    else:
+        desc_up = out["descricao"].astype(str).str.strip().str.upper()
+        eh_mp_s = desc_up.str.startswith("MP ") | desc_up.str.startswith("ME ")
+        if isinstance(mp_custom_map, dict) and mp_custom_map:
+            cod_str = out["codigo"].astype(str)
+            custom_vals = cod_str.map(lambda c: mp_custom_map[c] if c in mp_custom_map else None)
+            eh_mp_s = custom_vals.combine_first(eh_mp_s).astype(bool)
+
+    total_dias_loja = 0
+    dias_com_venda = pd.Series(0, index=out.index, dtype=int)
+    if df_saidas is not None and not df_saidas.empty:
+        col_dt = "data" if "data" in df_saidas.columns else ("data_saida" if "data_saida" in df_saidas.columns else None)
+        if col_dt is not None and "codigo" in df_saidas.columns and "qtd_saida" in df_saidas.columns:
+            qtd_s = pd.to_numeric(df_saidas["qtd_saida"], errors="coerce").fillna(0.0)
+            df_s_pos = df_saidas[qtd_s > 0.0].copy()
+            if not df_s_pos.empty:
+                dt_s = converter_datas_deterministico(df_s_pos[col_dt])
+                df_s_pos = df_s_pos[dt_s.notna()].copy()
+                if not df_s_pos.empty:
+                    df_s_pos["_dt_dia"] = dt_s[dt_s.notna()].dt.normalize()
+                    dt_max = df_s_pos["_dt_dia"].max()
+                    df_60 = df_s_pos[df_s_pos["_dt_dia"] >= (dt_max - pd.Timedelta(days=60))]
+                    if not df_60.empty:
+                        total_dias_loja = int(df_60["_dt_dia"].nunique())
+                        mapa_dias = df_60.groupby(df_60["codigo"].astype(str))["_dt_dia"].nunique().to_dict()
+                        dias_com_venda = out["codigo"].astype(str).map(mapa_dias).fillna(0).astype(int)
+
+    freq_pct = dias_com_venda / float(max(total_dias_loja, 1))
+    curva_final = curva_base.copy()
+
+    if total_dias_loja >= 10:
+        promo_a = (freq_pct >= 0.45) & (dias_com_venda >= 6)
+        promo_b = (~promo_a) & (freq_pct >= 0.20) & (dias_com_venda >= 3) & (curva_base == "C")
+        curva_final[promo_a] = "A"
+        curva_final[promo_b] = "B"
+        promovido = promo_a | promo_b
+        trava_esporadico = (~eh_mp_s) & (dias_com_venda <= 2) & (~promovido)
+        curva_final[trava_esporadico] = "C"
+
+    r_imp = impacto_diario.rank(method="average", pct=True).fillna(0.0)
+    r_freq = freq_pct.rank(method="average", pct=True).fillna(0.0)
+    score_rel = (0.60 * r_imp + 0.40 * r_freq).where(~eh_mp_s, r_imp).clip(0.0, 1.0)
+
+    out["curva_abc"] = curva_final
+    out["_score_relevancia"] = score_rel
+    return out
+
+
+def _ordenar_sugestoes_por_prioridade(df_calc: pd.DataFrame, lead_time: float) -> pd.DataFrame:
+    """Ordena sugestões de compra nas 5 faixas de prioridade com trava exata de 15 dias."""
+    if df_calc.empty:
+        return df_calc.copy()
+
+    df_ord = df_calc.copy()
+    limite_alerta_curto = max(float(lead_time), 15.0)
+    curva_s = df_ord["curva_abc"].fillna("C").astype(str)
+    saldo_s = pd.to_numeric(df_ord["saldo_atual"], errors="coerce").fillna(0.0)
+    giro_s = pd.to_numeric(df_ord["giro_diario"], errors="coerce").fillna(0.0)
+    auton_s = pd.to_numeric(df_ord["autonomia_dias"], errors="coerce").fillna(999.0)
+    sug_s = pd.to_numeric(df_ord["sugestao_compra"], errors="coerce").fillna(0.0)
+    custo_s = pd.to_numeric(df_ord["custo_unitario"], errors="coerce").fillna(0.0)
+
+    eh_ab = curva_s.isin(["A", "B"])
+    eh_zerado = (saldo_s <= 0.0) & (giro_s > 0.0)
+    eh_ruptura_lead = (saldo_s > 0.0) & (auton_s <= float(lead_time))
+    eh_ate_15d = (saldo_s > 0.0) & (auton_s <= limite_alerta_curto)
+
+    prio_s = pd.Series(4, index=df_ord.index, dtype=int)
+    prio_s[eh_ab] = 3
+    prio_s[(~eh_ab) & (eh_zerado | eh_ate_15d)] = 2
+    prio_s[eh_ab & eh_ate_15d] = 1
+    prio_s[eh_ab & (eh_zerado | eh_ruptura_lead)] = 0
+
+    curva_ord_map = {"A": 0, "B": 1, "C": 2}
+    df_ord["_prio_compra"] = prio_s
+    df_ord["_curva_ord"] = curva_s.map(curva_ord_map).fillna(2).astype(int)
+    df_ord["_chave_autonomia"] = auton_s.where(prio_s.isin([0, 1]), 0.0)
+    df_ord["_total_est"] = (sug_s * custo_s).fillna(0.0)
+
+    return df_ord.sort_values(
+        ["_prio_compra", "_curva_ord", "_chave_autonomia", "_score_relevancia", "_total_est"],
+        ascending=[True, True, True, False, False],
+    ).drop(columns=["_prio_compra", "_curva_ord", "_chave_autonomia", "_total_est", "_score_relevancia"], errors="ignore")
+
+
 def render_tab_compras(ctx: dict) -> None:
     """Renderiza a Aba 2 — Sugestão de Compras & Cotação."""
     db_supabase = ctx["db_supabase"]
@@ -406,6 +525,8 @@ def render_tab_compras(ctx: dict) -> None:
         else:
             df_calc["sugestao_compra"] = df_calc["sugestao_padrao"]
 
+        df_calc = _calcular_curva_abc_hibrida(df_calc, df_saidas, mp_custom_map=mp_custom_map)
+
         def _canonizar_texto_busca(txt: str) -> str:
             s = unicodedata.normalize("NFKD", str(txt)).encode("ASCII", "ignore").decode("utf-8").lower()
             s = re.sub(r"\bd[\s'\-]*agua\b", "dagua", s)
@@ -457,44 +578,9 @@ def render_tab_compras(ctx: dict) -> None:
         if filtrar_apenas_picos:
             df_calc = df_calc[df_calc["tem_pico"] == True].copy()
         if arq_lista_cotacao is None and not df_calc.empty:
-            lead_f_ord = float(lead_time)
-            df_calc["_inv_ord"] = (df_calc["sugestao_compra"] * df_calc["custo_unitario"]).fillna(0.0)
-            prios_compra = []
-            ord_autons = []
-            for saldo_i, giro_i, auton_i, pp_i, pico_i in zip(
-                df_calc["saldo_atual"],
-                df_calc["giro_diario"],
-                df_calc["autonomia_dias"],
-                df_calc["ponto_pedido"],
-                df_calc["tem_pico"],
-            ):
-                s_v = float(saldo_i)
-                g_v = float(giro_i)
-                a_v = float(auton_i)
-                pp_v = float(pp_i)
-                if s_v <= 0.0 and g_v > 0.0:
-                    prios_compra.append(0)
-                    ord_autons.append(0.0)
-                elif s_v > 0.0 and g_v > 0.0 and a_v <= lead_f_ord:
-                    prios_compra.append(1)
-                    ord_autons.append(a_v)
-                elif g_v > 0.0 and s_v <= pp_v:
-                    prios_compra.append(2)
-                    ord_autons.append(a_v)
-                elif bool(pico_i):
-                    prios_compra.append(3)
-                    ord_autons.append(0.0)
-                else:
-                    prios_compra.append(4)
-                    ord_autons.append(0.0)
-            df_calc["_prio_compra"] = prios_compra
-            df_calc["_ord_auton"] = ord_autons
-            df_compras = df_calc.sort_values(
-                ["_prio_compra", "_ord_auton", "_inv_ord", "giro_diario", "descricao"],
-                ascending=[True, True, False, False, True],
-            ).drop(columns=["_prio_compra", "_ord_auton", "_inv_ord"])
+            df_compras = _ordenar_sugestoes_por_prioridade(df_calc, float(lead_time))
         else:
-            df_compras = df_calc.copy()
+            df_compras = df_calc.drop(columns=["_score_relevancia"], errors="ignore").copy()
         df_compras = df_compras.drop_duplicates(subset=["codigo"], keep="first").reset_index(drop=True)
         total_item_s = (df_compras["sugestao_compra"] * df_compras["custo_unitario"]).round(2)
         df_completo_13_cols = pd.DataFrame(
@@ -547,11 +633,16 @@ def render_tab_compras(ctx: dict) -> None:
                 "e confirme no botão abaixo da tabela para ocultá-los por **15 dias** (eles voltam sozinhos assim que entrarem na NF)."
             )
 
+        _curva_badges = {"A": "🏆 A", "B": "⭐ B", "C": "🔹 C"}
         df_editor_aba2 = pd.DataFrame(
             {
                 "ja_comprei": [bool(marcar_todos_compra_aba2)] * len(df_compras),
                 "Cód.": df_compras["codigo"].values,
                 "Descrição": df_compras["descricao"].values,
+                "Curva": [
+                    _curva_badges.get(str(c), "🔹 C")
+                    for c in (df_compras["curva_abc"].values if "curva_abc" in df_compras.columns else ["C"] * len(df_compras))
+                ],
                 "Alerta & Saída": df_compras["alerta_saida_recente"].values,
                 "Saldo": [formatar_qtd_br(v) for v in df_compras["saldo_atual"].values],
                 "Venc. ≤60d": [formatar_qtd_br(v) for v in df_compras["vencendo_60d"].values],
@@ -579,6 +670,7 @@ def render_tab_compras(ctx: dict) -> None:
             disabled=[
                 "Cód.",
                 "Descrição",
+                "Curva",
                 "Alerta & Saída",
                 "Saldo",
                 "Venc. ≤60d",
@@ -605,6 +697,11 @@ def render_tab_compras(ctx: dict) -> None:
                     "Descrição",
                     help="Descrição Completa do Produto no ERP.",
                     width="medium",
+                ),
+                "Curva": st.column_config.TextColumn(
+                    "Curva",
+                    help="Curva ABC Híbrida (Giro Financeiro + Frequência de Balcão + Trava Anti-Esporádico).",
+                    width="small",
                 ),
                 "Alerta & Saída": st.column_config.TextColumn(
                     "Alerta & Saída",
