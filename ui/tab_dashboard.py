@@ -316,31 +316,110 @@ def render_tab_dashboard(ctx: dict) -> None:
         )
 
         st.markdown("---")
-        g_col1, g_col2 = st.columns(2)
         faixa_saude_clicada = None
         depto_clicado = None
+        ev_chart_s = None
+        ev_chart_d = None
+        linhas_sel_saude = []
+        linhas_sel_dep = []
 
-        with g_col1:
-            st.markdown("#### 1. Saúde do Capital Imobilizado por Autonomia de Giro")
-            st.caption("👆 **Clique em uma barra do gráfico ou em uma linha da tabela** para abrir os produtos daquele grupo!")
-            df_ativos_bi = df_bi[df_bi["saldo_pos"] > 0].copy()
-            if not df_ativos_bi.empty:
-                res_saude_bi = (
-                    df_ativos_bi.groupby("faixa_saude", as_index=False)
-                    .agg(
-                        SKUs=("codigo", "count"),
-                        Capital=("valor_estoque", "sum"),
-                        CMV_Mensal=("cmv_mensal", "sum"),
-                    )
-                    .sort_values("faixa_saude")
-                    .reset_index(drop=True)
+        # Preparação de dados — Bloco 1 (Saúde do Capital Imobilizado)
+        df_ativos_bi = df_bi[df_bi["saldo_pos"] > 0].copy()
+        res_saude_bi = pd.DataFrame()
+        df_saude_exib = pd.DataFrame()
+        altura_saude = 310
+        if not df_ativos_bi.empty:
+            res_saude_bi = (
+                df_ativos_bi.groupby("faixa_saude", as_index=False)
+                .agg(
+                    SKUs=("codigo", "count"),
+                    Capital=("valor_estoque", "sum"),
+                    CMV_Mensal=("cmv_mensal", "sum"),
                 )
-                res_saude_bi["% Capital"] = (res_saude_bi["Capital"] / max(tot_cap_bi, 1.0)) * 100.0
+                .sort_values("faixa_saude")
+                .reset_index(drop=True)
+            )
+            res_saude_bi["% Capital"] = (res_saude_bi["Capital"] / max(tot_cap_bi, 1.0)) * 100.0
+            altura_saude = max(310, len(res_saude_bi) * 52)
+            df_saude_exib = res_saude_bi.rename(
+                columns={
+                    "faixa_saude": "Faixa de Saúde",
+                    "Capital": "Capital (R$)",
+                    "CMV_Mensal": "CMV/Mês (R$)",
+                    "% Capital": "% Cap.",
+                }
+            )
 
+        # Preparação de dados — Bloco 2 (Capital vs. Giro Mensal por Departamento)
+        res_depto_bi = (
+            df_bi.groupby("departamento", as_index=False)
+            .agg(
+                SKUs=("codigo", lambda s: int((df_bi.loc[s.index, "saldo_pos"] > 0).sum())),
+                Capital=("valor_estoque", "sum"),
+                CMV_Mensal=("cmv_mensal", "sum"),
+            )
+            .sort_values("Capital", ascending=False)
+        )
+        res_depto_bi = res_depto_bi[(res_depto_bi["Capital"] > 0) | (res_depto_bi["CMV_Mensal"] > 0)].reset_index(drop=True)
+        df_dep_chart = pd.DataFrame()
+        ordem_deptos = []
+        df_dep_exib = pd.DataFrame()
+        altura_dep = max(278, altura_saude - 32)
+        if not res_depto_bi.empty:
+            res_depto_bi["Cobertura"] = [
+                round(c / (m / 30.0), 0) if m > 0 else 999.0
+                for c, m in zip(res_depto_bi["Capital"], res_depto_bi["CMV_Mensal"])
+            ]
+            df_dep_top8 = res_depto_bi.head(8).copy()
+            ordem_deptos = list(df_dep_top8["departamento"])
+            linhas_dep_melt = []
+            for _, r_dp in df_dep_top8.iterrows():
+                linhas_dep_melt.append(
+                    {
+                        "departamento": r_dp["departamento"],
+                        "Indicador": "Capital Atual (R$)",
+                        "Valor": float(r_dp["Capital"]),
+                        "SKUs": int(r_dp["SKUs"]),
+                        "Capital_Ref": float(r_dp["Capital"]),
+                        "CMV_Ref": float(r_dp["CMV_Mensal"]),
+                    }
+                )
+                linhas_dep_melt.append(
+                    {
+                        "departamento": r_dp["departamento"],
+                        "Indicador": "Giro CMV/Mês (R$)",
+                        "Valor": float(r_dp["CMV_Mensal"]),
+                        "SKUs": int(r_dp["SKUs"]),
+                        "Capital_Ref": float(r_dp["Capital"]),
+                        "CMV_Ref": float(r_dp["CMV_Mensal"]),
+                    }
+                )
+            df_dep_chart = pd.DataFrame(linhas_dep_melt)
+            df_dep_exib = res_depto_bi.rename(
+                columns={
+                    "departamento": "Grupo / Departamento",
+                    "SKUs": "SKUs",
+                    "Capital": "Capital (R$)",
+                    "CMV_Mensal": "CMV/Mês (R$)",
+                }
+            )
+
+        # Faixa 1 — Cabeçalhos alinhados
+        col_h1, col_h2 = st.columns(2)
+        with col_h1:
+            st.markdown("#### 1. Saúde do Capital Imobilizado por Autonomia de Giro")
+            st.caption("👆 **Clique em uma barra ou linha da tabela** para abrir os produtos da faixa.")
+        with col_h2:
+            st.markdown("#### 2. Capital vs. Giro Mensal (CMV) por Departamento")
+            st.caption("👆 **Top 8 Departamentos** — clique na barra ou na tabela para abrir os produtos.")
+
+        # Faixa 2 — Gráficos Altair alinhados
+        col_g1, col_g2 = st.columns(2)
+        with col_g1:
+            if not df_ativos_bi.empty:
                 try:
                     import altair as alt
                     sel_bar_saude = alt.selection_point(fields=["faixa_saude"], name="sel_saude")
-                    altura_saude = max(310, len(res_saude_bi) * 52)
                     chart_saude = (
                         alt.Chart(res_saude_bi)
                         .mark_bar(cornerRadiusEnd=6, height=22)
@@ -370,88 +449,19 @@ def render_tab_dashboard(ctx: dict) -> None:
                         .properties(height=altura_saude)
                     )
                     ev_chart_s = st.altair_chart(chart_saude, use_container_width=True, on_select="rerun", key="alt_chart_saude_bi")
-                    faixa_saude_clicada = _extrair_selecao_altair(ev_chart_s, "faixa_saude")
                 except Exception:
                     st.bar_chart(
                         res_saude_bi.set_index("faixa_saude")[["Capital"]],
                         use_container_width=True,
-                        height=310,
+                        height=altura_saude,
                     )
-
-                df_saude_exib = res_saude_bi.rename(
-                    columns={
-                        "faixa_saude": "Faixa de Saúde",
-                        "Capital": "Capital (R$)",
-                        "CMV_Mensal": "CMV/Mês (R$)",
-                        "% Capital": "% Cap.",
-                    }
-                )
-                linhas_sel_saude = _renderizar_dataframe_selecionavel(
-                    estilizar_tabela_br(
-                        df_saude_exib,
-                        formatadores={
-                            "SKUs": formatar_num_br,
-                            "Capital (R$)": formatar_moeda_br,
-                            "CMV/Mês (R$)": formatar_moeda_br,
-                            "% Cap.": lambda x: formatar_pct_br(x, 1),
-                        },
-                        colunas_esquerda=["Faixa de Saúde"],
-                    ),
-                    key="df_sel_saude_bi",
-                )
-                if linhas_sel_saude:
-                    idx_s = linhas_sel_saude[0]
-                    if 0 <= idx_s < len(res_saude_bi):
-                        faixa_saude_clicada = str(res_saude_bi.iloc[idx_s]["faixa_saude"])
             else:
                 st.info("Nenhum item com saldo positivo no filtro atual.")
 
-        with g_col2:
-            st.markdown("#### 2. Capital Imobilizado vs. Giro Mensal (CMV) por Departamento")
-            st.caption("👆 **Top 8 Departamentos** (clique na barra ou na tabela abaixo para abrir os produtos do grupo)")
-            res_depto_bi = (
-                df_bi.groupby("departamento", as_index=False)
-                .agg(
-                    SKUs=("codigo", lambda s: int((df_bi.loc[s.index, "saldo_pos"] > 0).sum())),
-                    Capital=("valor_estoque", "sum"),
-                    CMV_Mensal=("cmv_mensal", "sum"),
-                )
-                .sort_values("Capital", ascending=False)
-            )
-            res_depto_bi = res_depto_bi[(res_depto_bi["Capital"] > 0) | (res_depto_bi["CMV_Mensal"] > 0)].reset_index(drop=True)
+        with col_g2:
             if not res_depto_bi.empty:
-                res_depto_bi["Cobertura"] = [
-                    round(c / (m / 30.0), 0) if m > 0 else 999.0
-                    for c, m in zip(res_depto_bi["Capital"], res_depto_bi["CMV_Mensal"])
-                ]
                 try:
                     import altair as alt
-                    df_dep_top8 = res_depto_bi.head(8).copy()
-                    ordem_deptos = list(df_dep_top8["departamento"])
-                    linhas_dep_melt = []
-                    for _, r_dp in df_dep_top8.iterrows():
-                        linhas_dep_melt.append(
-                            {
-                                "departamento": r_dp["departamento"],
-                                "Indicador": "Capital Atual (R$)",
-                                "Valor": float(r_dp["Capital"]),
-                                "SKUs": int(r_dp["SKUs"]),
-                                "Capital_Ref": float(r_dp["Capital"]),
-                                "CMV_Ref": float(r_dp["CMV_Mensal"]),
-                            }
-                        )
-                        linhas_dep_melt.append(
-                            {
-                                "departamento": r_dp["departamento"],
-                                "Indicador": "Giro CMV/Mês (R$)",
-                                "Valor": float(r_dp["CMV_Mensal"]),
-                                "SKUs": int(r_dp["SKUs"]),
-                                "Capital_Ref": float(r_dp["Capital"]),
-                                "CMV_Ref": float(r_dp["CMV_Mensal"]),
-                            }
-                        )
-                    df_dep_chart = pd.DataFrame(linhas_dep_melt)
-                    altura_dep = max(350, len(ordem_deptos) * 44)
                     sel_bar_dep = alt.selection_point(fields=["departamento"], name="sel_depto")
                     chart_dep = (
                         alt.Chart(df_dep_chart)
@@ -488,22 +498,34 @@ def render_tab_dashboard(ctx: dict) -> None:
                         .properties(height=altura_dep)
                     )
                     ev_chart_d = st.altair_chart(chart_dep, use_container_width=True, on_select="rerun", key="alt_chart_depto_bi")
-                    depto_clicado = _extrair_selecao_altair(ev_chart_d, "departamento")
                 except Exception:
                     st.bar_chart(
                         res_depto_bi.head(8).set_index("departamento")[["Capital", "CMV_Mensal"]],
                         use_container_width=True,
-                        height=350,
+                        height=altura_dep,
                     )
 
-                df_dep_exib = res_depto_bi.rename(
-                    columns={
-                        "departamento": "Grupo / Departamento",
-                        "SKUs": "SKUs",
-                        "Capital": "Capital (R$)",
-                        "CMV_Mensal": "CMV/Mês (R$)",
-                    }
+        # Faixa 3 — Tabelas alinhadas (topo e base)
+        col_t1, col_t2 = st.columns(2)
+        with col_t1:
+            if not df_ativos_bi.empty:
+                linhas_sel_saude = _renderizar_dataframe_selecionavel(
+                    estilizar_tabela_br(
+                        df_saude_exib,
+                        formatadores={
+                            "SKUs": formatar_num_br,
+                            "Capital (R$)": formatar_moeda_br,
+                            "CMV/Mês (R$)": formatar_moeda_br,
+                            "% Cap.": lambda x: formatar_pct_br(x, 1),
+                        },
+                        colunas_esquerda=["Faixa de Saúde"],
+                    ),
+                    key="df_sel_saude_bi",
+                    height=220,
                 )
+
+        with col_t2:
+            if not res_depto_bi.empty:
                 linhas_sel_dep = _renderizar_dataframe_selecionavel(
                     estilizar_tabela_br(
                         df_dep_exib,
@@ -516,11 +538,23 @@ def render_tab_dashboard(ctx: dict) -> None:
                         colunas_esquerda=["Grupo / Departamento"],
                     ),
                     key="df_sel_depto_bi",
+                    height=220,
                 )
-                if linhas_sel_dep:
-                    idx_d = linhas_sel_dep[0]
-                    if 0 <= idx_d < len(res_depto_bi):
-                        depto_clicado = str(res_depto_bi.iloc[idx_d]["departamento"])
+
+        # Extração das seleções interativas (gráfico ou tabela) para o Drill-Down
+        if ev_chart_s is not None:
+            faixa_saude_clicada = _extrair_selecao_altair(ev_chart_s, "faixa_saude")
+        if linhas_sel_saude:
+            idx_s = linhas_sel_saude[0]
+            if 0 <= idx_s < len(res_saude_bi):
+                faixa_saude_clicada = str(res_saude_bi.iloc[idx_s]["faixa_saude"])
+
+        if ev_chart_d is not None:
+            depto_clicado = _extrair_selecao_altair(ev_chart_d, "departamento")
+        if linhas_sel_dep:
+            idx_d = linhas_sel_dep[0]
+            if 0 <= idx_d < len(res_depto_bi):
+                depto_clicado = str(res_depto_bi.iloc[idx_d]["departamento"])
 
         # Painel de Detalhamento Interativo (Drill-Down) quando o usuário clica no Quadro 1 ou no Quadro 2
         if faixa_saude_clicada:
