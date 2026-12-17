@@ -2,12 +2,16 @@
 ui/tab_compras.py — Aba 2: Sugestão de Compras, Ponto de Pedido, Pico Sazonal,
 Cotação .xlsx e gestão de 'Já Comprei'.
 """
+import io
 import re
 import math
 import unicodedata
 from datetime import timedelta
 import pandas as pd
 import streamlit as st
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
 
 from parsers import (
     DIAS_PADRAO_SONECA_COMPRA,
@@ -31,6 +35,9 @@ from analytics import (
     calcular_motor_giro_sazonal,
     calcular_es_e_ponto_pedido_compras,
     deve_aplicar_reforco_pico,
+    eh_produto_depto_calcados_vestuario,
+    identificar_skus_grade_botinas,
+    calcular_grade_botinas,
 )
 
 
@@ -267,6 +274,8 @@ def render_tab_compras(ctx: dict) -> None:
     df_sai_fonte = df_saidas_bruto if arq_lista_cotacao is not None else df_saidas
     df_base_fonte = df_base_vendas if arq_lista_cotacao is not None else df_base_vendas_rel
     df_custos_fonte = df_custos if arq_lista_cotacao is not None else df_custos_rel
+    df_motor_completo = pd.DataFrame()
+    skus_grade_botinas: set[str] = set()
     if df_est_fonte.empty and df_base_fonte.empty and arq_lista_cotacao is None:
         st.info("Importe a Planilha de Estoque na Aba 6 (Importação & Backup) para calcular o giro e as sugestões de compra.")
     else:
@@ -372,6 +381,27 @@ def render_tab_compras(ctx: dict) -> None:
                 if not df_curto.empty:
                     mapa_venc_60d = df_curto.groupby("codigo")["saldo_lote"].sum().to_dict()
         df_calc["vencendo_60d"] = df_calc["codigo"].map(mapa_venc_60d).fillna(0.0)
+        mask_depto13_venc = df_calc["codigo"].map(
+            lambda c: eh_produto_depto_calcados_vestuario(c, mapa_skus=grupos_sku_custom)
+        )
+        df_calc.loc[mask_depto13_venc, "vencendo_60d"] = 0.0
+
+        # Mantém cópia completa do motor para o Controle de Grade e remove calçados com grade da tabela principal
+        df_motor_completo = df_calc.copy()
+        skus_grade_botinas = identificar_skus_grade_botinas(
+            df_est_fonte,
+            df_motor=df_motor_completo,
+            mapa_skus=grupos_sku_custom,
+        )
+        if skus_grade_botinas and not df_calc.empty:
+            mask_calcado_grade = df_calc["codigo"].astype(str).str.strip().isin(skus_grade_botinas)
+            qtd_botinas_direcionadas = int(mask_calcado_grade.sum())
+            if qtd_botinas_direcionadas > 0:
+                df_calc = df_calc[~mask_calcado_grade].copy()
+                st.caption(
+                    f"🥾 {formatar_num_br(qtd_botinas_direcionadas)} modelo(s) de botinas/calçados com grade "
+                    "foram direcionados automaticamente para a seção 'Controle de Grade' logo abaixo."
+                )
 
         # Estoque de Segurança (ES) e Ponto de Pedido (PP) por variabilidade da demanda (Z=1.65 Curva A, Z=1.28 B/C)
         cmv_diario_sku = df_calc["giro_diario"] * df_calc["custo_unitario"]
@@ -903,3 +933,263 @@ def render_tab_compras(ctx: dict) -> None:
                         st.rerun()
                     except Exception as e_dev:
                         st.error(f"❌ Erro ao devolver produtos: {e_dev}")
+
+    _render_secao_grade_botinas(
+        df_est_fonte=df_est_fonte,
+        df_motor_completo=df_motor_completo,
+        cobertura_desejada=int(cobertura_desejada),
+        lead_time=int(lead_time),
+        grupos_sku_custom=grupos_sku_custom,
+        codigos_em_transito=codigos_em_transito,
+        mostrar_comprados_transito=mostrar_comprados_transito,
+    )
+
+
+def _gerar_excel_grade_botinas(df_grade: pd.DataFrame, numeracoes_cols: list[int]) -> bytes:
+    """Gera planilha .xlsx com 2 abas formatadas (Sugestao_Compra_Grade e Saldo_Atual_Grade) e fórmulas vivas."""
+    wb = Workbook()
+    header_fill = PatternFill(start_color="1F2937", end_color="1F2937", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True, size=10)
+    miolo_fill = PatternFill(start_color="374151", end_color="374151", fill_type="solid")
+    total_fill = PatternFill(start_color="E5E7EB", end_color="E5E7EB", fill_type="solid")
+    total_font = Font(bold=True, size=10)
+
+    abas = [
+        ("Sugestao_Compra_Grade", "sug"),
+        ("Saldo_Atual_Grade", "saldo"),
+    ]
+    for idx_aba, (nome_aba, prefixo_col) in enumerate(abas):
+        ws = wb.active if idx_aba == 0 else wb.create_sheet(title=nome_aba)
+        ws.title = nome_aba
+
+        headers = (
+            ["Cód.", "Descrição", "Status", "Saldo Atual", "Giro/Mês"]
+            + [str(t) for t in numeracoes_cols]
+            + ["Total Pares", "Custo Un.", "Total (R$)"]
+        )
+        ws.append(headers)
+        for col_idx, h_txt in enumerate(headers, start=1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.font = header_font
+            cell.fill = miolo_fill if h_txt in {"39", "40", "41", "42"} else header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        first_num_col = 6
+        last_num_col = first_num_col + len(numeracoes_cols) - 1
+        col_tot_pares = last_num_col + 1
+        col_custo = last_num_col + 2
+        col_tot_rs = last_num_col + 3
+
+        let_ini = get_column_letter(first_num_col)
+        let_fim = get_column_letter(last_num_col)
+        let_pares = get_column_letter(col_tot_pares)
+        let_custo = get_column_letter(col_custo)
+        let_rs = get_column_letter(col_tot_rs)
+
+        for r_idx, row in enumerate(df_grade.itertuples(index=False), start=2):
+            vals_num = [int(getattr(row, f"{prefixo_col}_{t}", 0)) for t in numeracoes_cols]
+            linha = (
+                [
+                    str(getattr(row, "codigo", "")),
+                    str(getattr(row, "descricao", "")),
+                    str(getattr(row, "status_grade", "")),
+                    float(getattr(row, "saldo_total", 0.0)),
+                    round(float(getattr(row, "giro_mes", 0.0)), 2),
+                ]
+                + vals_num
+                + [
+                    f"=SUM({let_ini}{r_idx}:{let_fim}{r_idx})",
+                    round(float(getattr(row, "custo_unitario", 0.0)), 2),
+                    f"={let_pares}{r_idx}*{let_custo}{r_idx}",
+                ]
+            )
+            ws.append(linha)
+            ws.cell(row=r_idx, column=col_custo).number_format = "R$ #,##0.00"
+            ws.cell(row=r_idx, column=col_tot_rs).number_format = "R$ #,##0.00"
+
+        last_data_row = len(df_grade) + 1
+        tot_row = last_data_row + 1
+        ws.cell(row=tot_row, column=1, value="TOTAIS")
+        ws.cell(row=tot_row, column=4, value=f"=SUM(D2:D{last_data_row})")
+        for c_i in range(first_num_col, col_tot_pares + 1):
+            let_c = get_column_letter(c_i)
+            ws.cell(row=tot_row, column=c_i, value=f"=SUM({let_c}2:{let_c}{last_data_row})")
+        ws.cell(row=tot_row, column=col_tot_rs, value=f"=SUM({let_rs}2:{let_rs}{last_data_row})")
+        ws.cell(row=tot_row, column=col_tot_rs).number_format = "R$ #,##0.00"
+
+        for c_i in range(1, len(headers) + 1):
+            c_cell = ws.cell(row=tot_row, column=c_i)
+            c_cell.font = total_font
+            c_cell.fill = total_fill
+
+        ws.freeze_panes = "C2"
+        for c_i, h_txt in enumerate(headers, start=1):
+            max_len = max([len(str(h_txt))] + [len(str(ws.cell(row=r, column=c_i).value or "")) for r in range(2, last_data_row + 1)])
+            ws.column_dimensions[get_column_letter(c_i)].width = min(max(max_len + 3, 7), 44)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def _render_secao_grade_botinas(
+    df_est_fonte: pd.DataFrame,
+    df_motor_completo: pd.DataFrame,
+    cobertura_desejada: int,
+    lead_time: int,
+    grupos_sku_custom: dict,
+    codigos_em_transito: set,
+    mostrar_comprados_transito: bool,
+) -> None:
+    """Renderiza a seção dedicada de Controle de Grade — Botinas & Calçados."""
+    st.markdown("---")
+    st.markdown("### 🥾 Controle de Grade — Botinas & Calçados (Miolo Crítico: 39 ao 42)")
+    st.caption(
+        f"Sugestão calculada automaticamente pelo giro real de cada modelo (sem configuração manual) "
+        f"usando Cobertura Alvo de **{cobertura_desejada}d** e Lead Time de **{lead_time}d**."
+    )
+
+    if (df_est_fonte is None or df_est_fonte.empty) and (df_motor_completo is None or df_motor_completo.empty):
+        st.info("Nenhum dado de estoque carregado para calcular a grade de calçados.")
+        return
+
+    df_grade, numeracoes_cols, resumo_grade = calcular_grade_botinas(
+        df_estoque=df_est_fonte,
+        df_motor_compras=df_motor_completo,
+        cobertura_dias=int(cobertura_desejada),
+        lead_time=int(lead_time),
+        mapa_skus=grupos_sku_custom,
+    )
+
+    if codigos_em_transito:
+        if not mostrar_comprados_transito and not df_grade.empty:
+            mask_tr_g = df_grade["codigo"].isin(codigos_em_transito)
+            qtd_tr_g = int(mask_tr_g.sum())
+            if qtd_tr_g > 0:
+                df_grade = df_grade[~mask_tr_g].copy()
+                st.caption(f"🚚 {formatar_num_br(qtd_tr_g)} modelo(s) de calçados oculto(s) em 'Já Comprei / Em Trânsito'.")
+        elif mostrar_comprados_transito and not df_grade.empty:
+            df_grade["status_grade"] = [
+                f"🚚 Em Trânsito | {st_g}" if str(c) in codigos_em_transito else st_g
+                for c, st_g in zip(df_grade["codigo"], df_grade["status_grade"])
+            ]
+
+    if df_grade.empty:
+        st.info("Nenhum modelo de botina ou calçado com grade identificado no momento.")
+        return
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(
+        "Modelos de Calçados",
+        formatar_num_br(len(df_grade)),
+        delta=f"{formatar_num_br(int(round(df_grade['saldo_total'].sum())))} pares em estoque",
+    )
+    k2.metric("Capital em Botinas", formatar_moeda_br(float(df_grade["capital_parado"].sum())))
+    k3.metric("🔥 Furos no Miolo (39–42)", formatar_num_br(int((df_grade["_prio_grade"] == 0).sum())))
+    k4.metric(
+        "Pedido Sugerido (Grade)",
+        f"{formatar_num_br(int(df_grade['sugestao_total'].sum()))} pares",
+        delta=formatar_moeda_br(float(df_grade["total_estimado"].sum())),
+    )
+
+    ctrl1, ctrl2, ctrl3 = st.columns([2.2, 1.5, 1.3])
+    with ctrl1:
+        modo_visao = st.radio(
+            "Modo de visualização:",
+            options=["🛒 Sugestão de Compra por Numeração", "📦 Saldo Atual por Numeração"],
+            horizontal=True,
+            key="compras_grade_modo_visao",
+        )
+    with ctrl2:
+        busca_grade = st.text_input(
+            "🔍 Buscar modelo / referência:",
+            placeholder="Ex: 2525, couro forte, 8080...",
+            key="compras_grade_busca",
+        )
+    with ctrl3:
+        apenas_acao_grade = st.checkbox(
+            "🔥 Apenas Furo no Miolo / c/ Sugestão",
+            value=True,
+            key="compras_grade_apenas_acao",
+        )
+
+    df_view = df_grade.copy()
+    if busca_grade and busca_grade.strip():
+        termo_g = busca_grade.strip().lower()
+        alvo_g = (df_view["codigo"].astype(str) + " " + df_view["descricao"].astype(str)).str.lower()
+        df_view = df_view[alvo_g.str.contains(re.escape(termo_g), na=False)].copy()
+    if apenas_acao_grade:
+        df_view = df_view[(df_view["_prio_grade"] == 0) | (df_view["sugestao_total"] > 0)].copy()
+
+    if df_view.empty:
+        st.info("Nenhum modelo corresponde aos filtros selecionados na grade.")
+        return
+
+    eh_modo_sug = modo_visao.startswith("🛒")
+    prefixo_num = "sug" if eh_modo_sug else "saldo"
+    rotulos_num = {t: (f"⭐{t}" if t in (39, 40, 41, 42) else str(t)) for t in numeracoes_cols}
+
+    dados_tab = {
+        "Cód.": df_view["codigo"].values,
+        "Modelo / Descrição": df_view["descricao"].values,
+        "Status Grade": df_view["status_grade"].values,
+        "Saldo": [int(round(v)) for v in df_view["saldo_total"].values],
+        "Giro/Mês": [round(float(v), 1) for v in df_view["giro_mes"].values],
+    }
+    for t in numeracoes_cols:
+        dados_tab[rotulos_num[t]] = [int(v) for v in df_view[f"{prefixo_num}_{t}"].values]
+    dados_tab["Sugestão (Pares)"] = [int(v) for v in df_view["sugestao_total"].values]
+    dados_tab["Custo Un."] = [formatar_moeda_br(v) for v in df_view["custo_unitario"].values]
+    dados_tab["Total (R$)"] = [formatar_moeda_br(v) for v in df_view["total_estimado"].values]
+
+    df_tab_grade = pd.DataFrame(dados_tab)
+    col_cfg = {
+        "Cód.": st.column_config.TextColumn("Cód.", width="small"),
+        "Modelo / Descrição": st.column_config.TextColumn("Modelo / Descrição", width="medium"),
+        "Status Grade": st.column_config.TextColumn("Status Grade", width="medium"),
+        "Saldo": st.column_config.NumberColumn("Saldo", format="%d", width="small"),
+        "Giro/Mês": st.column_config.NumberColumn("Giro/Mês", format="%.1f", width="small"),
+        "Sugestão (Pares)": st.column_config.NumberColumn("Sugestão (Pares)", format="%d", width="small"),
+        "Custo Un.": st.column_config.TextColumn("Custo Un.", width="small"),
+        "Total (R$)": st.column_config.TextColumn("Total (R$)", width="small"),
+    }
+    for t in numeracoes_cols:
+        col_cfg[rotulos_num[t]] = st.column_config.NumberColumn(rotulos_num[t], format="%d", width="small")
+
+    cols_num_labels = [rotulos_num[t] for t in numeracoes_cols]
+    cols_miolo_labels = [rotulos_num[t] for t in numeracoes_cols if t in (39, 40, 41, 42)]
+    giro_por_idx = pd.Series(df_view["giro_dia"].values, index=df_tab_grade.index)
+
+    try:
+        def _estilo_num(col_s: pd.Series):
+            if eh_modo_sug:
+                return [
+                    "color: #166534; font-weight: bold; background-color: #dcfce7"
+                    if (pd.notna(v) and float(v) > 0)
+                    else "color: #9ca3af"
+                    for v in col_s
+                ]
+            eh_miolo_col = col_s.name in cols_miolo_labels
+            estilos = []
+            for idx_r, v in col_s.items():
+                if eh_miolo_col and pd.notna(v) and float(v) <= 0 and float(giro_por_idx.loc[idx_r]) > 0:
+                    estilos.append("color: #991b1b; font-weight: bold; background-color: #fee2e2")
+                elif pd.notna(v) and float(v) == 0:
+                    estilos.append("color: #9ca3af")
+                else:
+                    estilos.append("")
+            return estilos
+
+        styler_grade = df_tab_grade.style.apply(_estilo_num, subset=cols_num_labels)
+        st.dataframe(styler_grade, use_container_width=True, hide_index=True, column_config=col_cfg)
+    except Exception:
+        st.dataframe(df_tab_grade, use_container_width=True, hide_index=True, column_config=col_cfg)
+
+    st.download_button(
+        label="📥 Baixar Grade de Botinas (.xlsx)",
+        data=_gerar_excel_grade_botinas(df_grade, numeracoes_cols),
+        file_name=f"Grade_Botinas_Esteio_{hoje_br().strftime('%Y-%m-%d')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="btn_dl_grade_botinas_xlsx",
+    )

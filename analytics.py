@@ -3,6 +3,7 @@ analytics.py — Módulo de Inteligência Analítica: Motor de Giro Sazonal, Rad
 Curva ABC Financeira, Resolução Temporal Vetorizada (merge_asof) e Auditorias Fiscais/Descontos
 (Esteio Rural — Arquitetura Modular v37).
 """
+import re
 import pandas as pd
 import numpy as np
 import streamlit as st
@@ -17,6 +18,361 @@ from parsers import (
     padronizar_dataframe,
     identificar_produto_mp,
 )
+
+
+_RE_NUM_CALCADO = re.compile(r"^(?:n[º°o\.]?|tam\.?|num\.?)?\s*(\d{2})(?:\.0+)?$", re.IGNORECASE)
+_KEYWORDS_CALCADO_GERAL = (
+    "BOTINA",
+    "BOTA ",
+    "COTURNO",
+    "GALOCHA",
+    "SAPATO",
+    "TENIS",
+    "TÊNIS",
+    "CHINELO",
+    "CALCADO",
+    "CALÇADO",
+)
+_KEYWORDS_CALCADO_CLARO = (
+    "BOTINA",
+    "BOTA ",
+    "COTURNO",
+    "GALOCHA",
+    "SAPATO",
+    "TENIS",
+    "TÊNIS",
+    "CHINELO",
+)
+
+
+_KEYWORDS_NAO_CALCADO = (
+    "GRAXA",
+    "PALMILHA",
+    "MEIA ",
+    "MEIAS",
+    "CADARCO",
+    "CADARÇO",
+    "CINTO",
+    "BONE ",
+    "BONÉ",
+    "CAMISA",
+    "CAMISETA",
+    "CALCA ",
+    "CALÇA ",
+    "LUVA",
+    "DE SAPATO",
+    "P/ SAPATO",
+    "PARA SAPATO",
+)
+
+
+def extrair_numeracao_calcado(valor) -> int | None:
+    """Extrai numeração válida de calçado (18 a 48) a partir da coluna lote."""
+    if valor is None or pd.isna(valor):
+        return None
+    s = str(valor).strip()
+    if not s:
+        return None
+    m = _RE_NUM_CALCADO.match(s)
+    if not m:
+        return None
+    num = int(m.group(1))
+    return num if 18 <= num <= 48 else None
+
+
+def eh_produto_depto_calcados_vestuario(
+    codigo,
+    grupo_nome: str = "",
+    mapa_prefixos: dict | None = None,
+    mapa_skus: dict | None = None,
+) -> bool:
+    """Retorna True se o SKU pertencer ao Departamento 13 (Botinas, Calçados & Vestuário)."""
+    cod_str = str(codigo or "").strip()
+    cod_sem_zero = cod_str.lstrip("0")
+    grp = str(grupo_nome or "").strip()
+    if not grp and isinstance(mapa_skus, dict):
+        grp = str(mapa_skus.get(cod_str) or mapa_skus.get(cod_sem_zero) or "").strip()
+    if not grp and isinstance(mapa_prefixos, dict) and cod_str:
+        for pref, nome_pref in sorted(mapa_prefixos.items(), key=lambda x: len(str(x[0])), reverse=True):
+            p_str = str(pref).strip()
+            if p_str and (cod_str.startswith(p_str) or cod_sem_zero.startswith(p_str)):
+                grp = str(nome_pref or "").strip()
+                break
+    if grp:
+        return grp.startswith("13")
+    return cod_str.startswith("13") or cod_sem_zero.startswith("13")
+
+
+def identificar_skus_grade_botinas(
+    df_estoque: pd.DataFrame,
+    df_motor: pd.DataFrame | None = None,
+    mapa_prefixos: dict | None = None,
+    mapa_skus: dict | None = None,
+) -> set[str]:
+    """Identifica SKUs que pertencem ao Controle de Grade de Botinas & Calçados."""
+    mapa_desc: dict[str, str] = {}
+    cods_com_num_valida: set[str] = set()
+
+    if df_estoque is not None and not df_estoque.empty and "codigo" in df_estoque.columns:
+        has_desc = "descricao" in df_estoque.columns
+        has_lote = "lote" in df_estoque.columns
+        for row in df_estoque.itertuples(index=False):
+            cod = str(getattr(row, "codigo", "") or "").strip()
+            if not cod:
+                continue
+            if has_desc and cod not in mapa_desc:
+                desc_v = str(getattr(row, "descricao", "") or "").strip()
+                if desc_v:
+                    mapa_desc[cod] = desc_v
+            if has_lote and cod not in cods_com_num_valida:
+                if extrair_numeracao_calcado(getattr(row, "lote", None)) is not None:
+                    cods_com_num_valida.add(cod)
+
+    if df_motor is not None and not df_motor.empty and "codigo" in df_motor.columns:
+        has_desc_m = "descricao" in df_motor.columns
+        for row in df_motor.itertuples(index=False):
+            cod = str(getattr(row, "codigo", "") or "").strip()
+            if not cod:
+                continue
+            if has_desc_m and cod not in mapa_desc:
+                desc_v = str(getattr(row, "descricao", "") or "").strip()
+                if desc_v:
+                    mapa_desc[cod] = desc_v
+
+    skus_grade: set[str] = set()
+    todos_cods = set(mapa_desc.keys()) | cods_com_num_valida
+    for cod in todos_cods:
+        desc_up = mapa_desc.get(cod, "").upper()
+        eh_depto13 = eh_produto_depto_calcados_vestuario(
+            cod, mapa_prefixos=mapa_prefixos, mapa_skus=mapa_skus
+        )
+        # Regra A: Depto 13 ou descrição de calçado com ao menos 1 lote numérico 18..48
+        if cod in cods_com_num_valida:
+            if eh_depto13 or any(kw in desc_up for kw in _KEYWORDS_CALCADO_GERAL):
+                skus_grade.add(cod)
+                continue
+        # Regra B: Botina/calçado do Depto 13 totalmente zerada sem linhas de lote
+        if eh_depto13 and not any(nk in desc_up for nk in _KEYWORDS_NAO_CALCADO):
+            if any(kw in desc_up for kw in _KEYWORDS_CALCADO_CLARO):
+                skus_grade.add(cod)
+
+    return skus_grade
+
+
+def calcular_grade_botinas(
+    df_estoque: pd.DataFrame,
+    df_motor_compras: pd.DataFrame,
+    cobertura_dias: int = 90,
+    lead_time: int = 10,
+    mapa_prefixos: dict | None = None,
+    mapa_skus: dict | None = None,
+) -> tuple[pd.DataFrame, list[int], dict]:
+    """Calcula matriz de saldos, sugestão cirúrgica por numeração e status de grade para botinas."""
+    skus_grade = identificar_skus_grade_botinas(
+        df_estoque, df_motor=df_motor_compras, mapa_prefixos=mapa_prefixos, mapa_skus=mapa_skus
+    )
+    if not skus_grade:
+        return pd.DataFrame(), [], {}
+
+    # Agrega saldos por (codigo, numeração) e captura saldo_geral único do SKU
+    saldos_lote_map: dict[tuple[str, int], float] = {}
+    nums_obs_por_sku: dict[str, set[int]] = {c: set() for c in skus_grade}
+    saldo_geral_est: dict[str, float] = {}
+    desc_est_map: dict[str, str] = {}
+    nums_extras_positivos: set[int] = set()
+
+    if df_estoque is not None and not df_estoque.empty and "codigo" in df_estoque.columns:
+        df_e = df_estoque[df_estoque["codigo"].astype(str).str.strip().isin(skus_grade)].copy()
+        for row in df_e.itertuples(index=False):
+            cod = str(getattr(row, "codigo", "") or "").strip()
+            if not cod:
+                continue
+            if cod not in desc_est_map:
+                d_val = str(getattr(row, "descricao", "") or "").strip()
+                if d_val:
+                    desc_est_map[cod] = d_val
+            if cod not in saldo_geral_est and hasattr(row, "saldo_geral"):
+                sg = pd.to_numeric(getattr(row, "saldo_geral", 0.0), errors="coerce")
+                if pd.notna(sg):
+                    saldo_geral_est[cod] = max(float(sg), 0.0)
+            num = extrair_numeracao_calcado(getattr(row, "lote", None))
+            if num is not None:
+                nums_obs_por_sku.setdefault(cod, set()).add(num)
+                sl_raw = pd.to_numeric(getattr(row, "saldo_lote", 0.0), errors="coerce")
+                sl = max(float(sl_raw), 0.0) if pd.notna(sl_raw) else 0.0
+                saldos_lote_map[(cod, num)] = saldos_lote_map.get((cod, num), 0.0) + sl
+                if sl > 0:
+                    nums_extras_positivos.add(num)
+
+    numeracoes_cols = sorted(set(range(35, 46)) | nums_extras_positivos)
+
+    # Dados do motor de compras por SKU
+    motor_map: dict[str, dict] = {}
+    if df_motor_compras is not None and not df_motor_compras.empty and "codigo" in df_motor_compras.columns:
+        for row in df_motor_compras.itertuples(index=False):
+            cod = str(getattr(row, "codigo", "") or "").strip()
+            if cod not in skus_grade or cod in motor_map:
+                continue
+            giro_val = getattr(row, "giro_diario", None)
+            if giro_val is None or pd.isna(giro_val):
+                giro_val = getattr(row, "giro_ponderado", 0.0)
+            giro_d = max(float(pd.to_numeric(giro_val, errors="coerce") or 0.0), 0.0)
+            custo_u = max(float(pd.to_numeric(getattr(row, "custo_unitario", 0.0), errors="coerce") or 0.0), 0.0)
+            saldo_m = max(float(pd.to_numeric(getattr(row, "saldo_atual", 0.0), errors="coerce") or 0.0), 0.0)
+            desc_m = str(getattr(row, "descricao", "") or "").strip()
+            motor_map[cod] = {
+                "giro_dia": giro_d,
+                "custo_unitario": custo_u,
+                "saldo_atual": saldo_m,
+                "descricao": desc_m,
+            }
+
+    pesos_base_adulto = {
+        35: 0.015,
+        36: 0.025,
+        37: 0.050,
+        38: 0.095,
+        39: 0.145,
+        40: 0.195,
+        41: 0.195,
+        42: 0.145,
+        43: 0.080,
+        44: 0.040,
+        45: 0.015,
+    }
+    dias_horizonte = max(int(cobertura_dias) + int(lead_time), 1)
+    linhas = []
+
+    for cod in sorted(skus_grade):
+        info_m = motor_map.get(cod, {})
+        giro_dia = float(info_m.get("giro_dia", 0.0))
+        custo_unitario = float(info_m.get("custo_unitario", 0.0))
+        descricao = info_m.get("descricao") or desc_est_map.get(cod) or "Calçado sem descrição"
+
+        nums_obs = nums_obs_por_sku.get(cod, set())
+        soma_lotes = sum(saldos_lote_map.get((cod, t), 0.0) for t in numeracoes_cols)
+        if cod in saldo_geral_est:
+            saldo_total = saldo_geral_est[cod]
+        elif cod in motor_map:
+            saldo_total = float(info_m.get("saldo_atual", soma_lotes))
+        else:
+            saldo_total = soma_lotes
+
+        # Auto-adaptação da curva de pesos por modelo
+        if nums_obs and max(nums_obs) <= 39:
+            n_min, n_max = min(nums_obs), max(nums_obs)
+            while (n_max - n_min + 1) < 4:
+                if n_min > 18:
+                    n_min -= 1
+                if (n_max - n_min + 1) < 4 and n_max < 39:
+                    n_max += 1
+                if n_min == 18 and n_max == 39:
+                    break
+            faixa_ativa = list(range(n_min, n_max + 1))
+            centro = (n_min + n_max) / 2.0
+            n_faixa = len(faixa_ativa)
+            if n_faixa <= 3:
+                miolo = faixa_ativa[:]
+            elif n_faixa % 2 == 0:
+                mid = n_faixa // 2
+                miolo = faixa_ativa[mid - 1 : mid + 1]
+            else:
+                mid = n_faixa // 2
+                miolo = faixa_ativa[mid - 1 : mid + 2]
+            pesos_brutos = {t: max(0.25, 1.0 - 0.25 * abs(t - centro)) for t in faixa_ativa}
+        else:
+            miolo = [39, 40, 41, 42]
+            if nums_obs:
+                faixa_ativa = sorted(nums_obs | {37, 38, 39, 40, 41, 42, 43, 44})
+            else:
+                faixa_ativa = [39, 40, 41, 42]
+            pesos_brutos = {t: pesos_base_adulto.get(t, 0.010) for t in faixa_ativa}
+
+        soma_w = sum(pesos_brutos.values()) or 1.0
+        pesos_norm = {t: w / soma_w for t, w in pesos_brutos.items()}
+
+        demanda_alvo_modelo = giro_dia * dias_horizonte
+        saldos_t: dict[int, int] = {}
+        sugs_t: dict[int, int] = {}
+        faixa_ativa_set = set(faixa_ativa)
+
+        for t in numeracoes_cols:
+            s_t = int(round(saldos_lote_map.get((cod, t), 0.0)))
+            saldos_t[t] = s_t
+            if t not in faixa_ativa_set or giro_dia <= 0.0:
+                sugs_t[t] = 0
+                continue
+            alvo_t = int(round(demanda_alvo_modelo * pesos_norm[t]))
+            if t in miolo and (giro_dia >= (1.0 / 45.0) or demanda_alvo_modelo >= 2.0):
+                alvo_t = max(alvo_t, 1)
+            sugs_t[t] = max(0, alvo_t - s_t)
+
+        furos_miolo = [t for t in miolo if saldos_t.get(t, 0) <= 0]
+        sugestao_total = int(sum(sugs_t.values()))
+        sugestao_miolo = int(sum(sugs_t.get(t, 0) for t in miolo))
+
+        if giro_dia <= 0.0:
+            prio_grade = 4
+            status_grade = "🧊 Encalhada / Só Pontas"
+        elif len(furos_miolo) > 0:
+            prio_grade = 0
+            status_grade = f"🔥 Furo Miolo ({', '.join(map(str, furos_miolo))})"
+        elif sugestao_miolo > 0:
+            prio_grade = 1
+            status_grade = "⚠️ Miolo Baixo"
+        elif sugestao_total > 0:
+            prio_grade = 2
+            status_grade = "🟠 Repor Pontas"
+        else:
+            prio_grade = 3
+            status_grade = "✅ Grade OK"
+
+        giro_mes = giro_dia * 30.0
+        autonomia_dias = round(saldo_total / giro_dia, 1) if giro_dia > 0.0 else 999.0
+        capital_parado = saldo_total * custo_unitario
+        total_estimado = sugestao_total * custo_unitario
+
+        reg = {
+            "codigo": cod,
+            "descricao": descricao,
+            "status_grade": status_grade,
+            "_prio_grade": prio_grade,
+            "saldo_total": round(saldo_total, 2),
+            "giro_dia": giro_dia,
+            "giro_mes": giro_mes,
+            "autonomia_dias": autonomia_dias,
+            "custo_unitario": custo_unitario,
+            "capital_parado": capital_parado,
+            "sugestao_total": sugestao_total,
+            "total_estimado": total_estimado,
+            "furos_miolo_qtd": len(furos_miolo),
+            "_impacto_giro": giro_dia * custo_unitario,
+        }
+        for t in numeracoes_cols:
+            reg[f"saldo_{t}"] = saldos_t[t]
+            reg[f"sug_{t}"] = sugs_t[t]
+        linhas.append(reg)
+
+    df_grade = pd.DataFrame(linhas)
+    df_grade = (
+        df_grade.sort_values(
+            ["_prio_grade", "_impacto_giro", "capital_parado"],
+            ascending=[True, False, False],
+        )
+        .drop(columns=["_impacto_giro"])
+        .reset_index(drop=True)
+    )
+
+    resumo_grade = {
+        "total_modelos": int(len(df_grade)),
+        "total_pares_estoque": int(round(df_grade["saldo_total"].sum())),
+        "capital_imobilizado": float(df_grade["capital_parado"].sum()),
+        "modelos_furo_miolo": int((df_grade["_prio_grade"] == 0).sum()),
+        "modelos_com_sugestao": int((df_grade["sugestao_total"] > 0).sum()),
+        "total_pares_sugeridos": int(df_grade["sugestao_total"].sum()),
+        "orcamento_estimado": float(df_grade["total_estimado"].sum()),
+    }
+    return df_grade, numeracoes_cols, resumo_grade
 
 
 # ==============================================================================
@@ -38,6 +394,16 @@ def calcular_plano_promocional_fefo(
     if df_estoque_ref is None or df_estoque_ref.empty:
         return pd.DataFrame()
     df_f = df_estoque_ref[df_estoque_ref["saldo_lote"] > 0].copy()
+    if df_f.empty:
+        return pd.DataFrame()
+    skus_calcados_grade = identificar_skus_grade_botinas(
+        df_estoque_ref, mapa_skus=grupos_sku_custom
+    )
+    mask_fora_fefo = df_f["codigo"].map(
+        lambda c: eh_produto_depto_calcados_vestuario(c, mapa_skus=grupos_sku_custom)
+        or str(c).strip() in skus_calcados_grade
+    )
+    df_f = df_f[~mask_fora_fefo].copy()
     if df_f.empty:
         return pd.DataFrame()
 
