@@ -1033,6 +1033,19 @@ def _gerar_excel_grade_botinas(df_grade: pd.DataFrame, numeracoes_cols: list[int
     return buf.getvalue()
 
 
+def _formatar_celula_grade(saldo_t, sug_t) -> str:
+    """Formata célula da matriz de grade no padrão unificado Saldo (+Compra)."""
+    s = int(round(float(saldo_t)))
+    q = int(round(float(sug_t)))
+    if s <= 0 and q > 0:
+        return f"0 (+{q})"
+    if s > 0 and q > 0:
+        return f"{s} (+{q})"
+    if s > 0:
+        return f"{s}"
+    return "·"
+
+
 def _render_secao_grade_botinas(
     df_est_fonte: pd.DataFrame,
     df_motor_completo: pd.DataFrame,
@@ -1093,21 +1106,14 @@ def _render_secao_grade_botinas(
         delta=formatar_moeda_br(float(df_grade["total_estimado"].sum())),
     )
 
-    ctrl1, ctrl2, ctrl3 = st.columns([2.2, 1.5, 1.3])
+    ctrl1, ctrl2 = st.columns([2.2, 1.5])
     with ctrl1:
-        modo_visao = st.radio(
-            "Modo de visualização:",
-            options=["🛒 Sugestão de Compra por Numeração", "📦 Saldo Atual por Numeração"],
-            horizontal=True,
-            key="compras_grade_modo_visao",
-        )
-    with ctrl2:
         busca_grade = st.text_input(
             "🔍 Buscar modelo / referência:",
             placeholder="Ex: 2525, couro forte, 8080...",
             key="compras_grade_busca",
         )
-    with ctrl3:
+    with ctrl2:
         apenas_acao_grade = st.checkbox(
             "🔥 Apenas Furo no Miolo / c/ Sugestão",
             value=True,
@@ -1126,8 +1132,10 @@ def _render_secao_grade_botinas(
         st.info("Nenhum modelo corresponde aos filtros selecionados na grade.")
         return
 
-    eh_modo_sug = modo_visao.startswith("🛒")
-    prefixo_num = "sug" if eh_modo_sug else "saldo"
+    st.caption(
+        "Leitura rápida das numerações: Saldo na prateleira (+Sugestão de compra) • 🔴 0 (+N) = Furo zerado | 🟢 S (+N) = Reforçar | N = Saldo OK | · = Zerado s/ pedido"
+    )
+
     rotulos_num = {t: (f"⭐{t}" if t in (39, 40, 41, 42) else str(t)) for t in numeracoes_cols}
 
     dados_tab = {
@@ -1138,7 +1146,10 @@ def _render_secao_grade_botinas(
         "Giro/Mês": [round(float(v), 1) for v in df_view["giro_mes"].values],
     }
     for t in numeracoes_cols:
-        dados_tab[rotulos_num[t]] = [int(v) for v in df_view[f"{prefixo_num}_{t}"].values]
+        dados_tab[rotulos_num[t]] = [
+            _formatar_celula_grade(s_v, q_v)
+            for s_v, q_v in zip(df_view[f"saldo_{t}"].values, df_view[f"sug_{t}"].values)
+        ]
     dados_tab["Sugestão (Pares)"] = [int(v) for v in df_view["sugestao_total"].values]
     dados_tab["Custo Un."] = [formatar_moeda_br(v) for v in df_view["custo_unitario"].values]
     dados_tab["Total (R$)"] = [formatar_moeda_br(v) for v in df_view["total_estimado"].values]
@@ -1155,30 +1166,23 @@ def _render_secao_grade_botinas(
         "Total (R$)": st.column_config.TextColumn("Total (R$)", width="small"),
     }
     for t in numeracoes_cols:
-        col_cfg[rotulos_num[t]] = st.column_config.NumberColumn(rotulos_num[t], format="%d", width="small")
+        col_cfg[rotulos_num[t]] = st.column_config.TextColumn(rotulos_num[t], width="small")
 
     cols_num_labels = [rotulos_num[t] for t in numeracoes_cols]
-    cols_miolo_labels = [rotulos_num[t] for t in numeracoes_cols if t in (39, 40, 41, 42)]
-    giro_por_idx = pd.Series(df_view["giro_dia"].values, index=df_tab_grade.index)
 
     try:
         def _estilo_num(col_s: pd.Series):
-            if eh_modo_sug:
-                return [
-                    "color: #166534; font-weight: bold; background-color: #dcfce7"
-                    if (pd.notna(v) and float(v) > 0)
-                    else "color: #9ca3af"
-                    for v in col_s
-                ]
-            eh_miolo_col = col_s.name in cols_miolo_labels
             estilos = []
-            for idx_r, v in col_s.items():
-                if eh_miolo_col and pd.notna(v) and float(v) <= 0 and float(giro_por_idx.loc[idx_r]) > 0:
-                    estilos.append("color: #991b1b; font-weight: bold; background-color: #fee2e2")
-                elif pd.notna(v) and float(v) == 0:
-                    estilos.append("color: #9ca3af")
+            for v in col_s:
+                val_str = "" if pd.isna(v) else str(v)
+                if val_str.startswith("0 (+"):
+                    estilos.append("background-color: rgba(239, 68, 68, 0.24); color: #fca5a5; font-weight: 700;")
+                elif "(+" in val_str:
+                    estilos.append("background-color: rgba(16, 185, 129, 0.20); color: #6ee7b7; font-weight: 700;")
+                elif val_str == "·":
+                    estilos.append("color: #475569;")
                 else:
-                    estilos.append("")
+                    estilos.append("color: #cbd5e1;")
             return estilos
 
         styler_grade = df_tab_grade.style.apply(_estilo_num, subset=cols_num_labels)
